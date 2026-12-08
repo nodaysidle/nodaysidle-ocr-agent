@@ -220,11 +220,41 @@ fn otsu(hist: &[u64; 256], total: u64) -> u8 {
 
 /// Median height of horizontal ink bands (text lines), ignoring 1-2 px rules.
 /// Expects dark ink on a light background.
+/// Vertical ink runs at least this long are rules, borders, scrollbars or
+/// cursor columns, not glyph strokes (a 96 px line's tallest glyph is ~80 px).
+const RULE_PX: usize = 96;
+
+/// Per row, how many ink pixels belong to text. Pixels in vertical runs of
+/// `RULE_PX` or more do not count, so a border or split-pane divider does not
+/// make every row look like text.
+pub fn text_ink_per_row(img: &Gray, threshold: u8) -> Vec<usize> {
+    let (w, h) = (img.width, img.height);
+    let mut per_row = vec![0usize; h];
+    for x in 0..w {
+        let mut y = 0;
+        while y < h {
+            if img.pixels[y * w + x] > threshold {
+                y += 1;
+                continue;
+            }
+            let start = y;
+            while y < h && img.pixels[y * w + x] <= threshold {
+                y += 1;
+            }
+            if y - start < RULE_PX {
+                for count in &mut per_row[start..y] {
+                    *count += 1;
+                }
+            }
+        }
+    }
+    per_row
+}
+
 pub fn text_line_height(img: &Gray, threshold: u8) -> Option<usize> {
     let mut runs = Vec::new();
     let mut run = 0usize;
-    for row in img.pixels.chunks_exact(img.width) {
-        let ink = row.iter().filter(|&&p| p <= threshold).count();
+    for ink in text_ink_per_row(img, threshold) {
         // A row that is nearly all "ink" is a rule or a selection bar, not glyphs.
         if ink > 0 && ink < img.width * 9 / 10 {
             run += 1;
@@ -426,9 +456,11 @@ pub fn prepare(bytes: &[u8]) -> Prepared {
             img = upscale2(&img);
             2.0
         }
-        Some(h) if h >= LARGE_TEXT_PX => {
+        // A "line" taller than half the region is a measurement gone wrong (an image,
+        // a filled box), not text to shrink.
+        Some(h) if h >= LARGE_TEXT_PX && h * 2 <= img.height => {
             // Bring the line height to roughly 14-21 px, where tesseract reads best.
-            let k = h.div_ceil(24).max(2);
+            let k = h.div_ceil(24).clamp(2, 6);
             img = downscale(&img, k);
             1.0 / k as f32
         }
@@ -483,8 +515,9 @@ pub fn band_cuts(img: &Gray, threshold: u8, line_px: usize, max_bands: usize) ->
     // Blank gaps between text lines: (first row, past-the-end row).
     let mut gaps: Vec<(usize, usize)> = Vec::new();
     let mut start = None;
-    for (y, row) in img.pixels.chunks_exact(img.width).enumerate() {
-        let blank = row.iter().all(|&p| p > threshold);
+    // Borders and dividers run through every row; cutting across them is harmless.
+    for (y, ink) in text_ink_per_row(img, threshold).into_iter().enumerate() {
+        let blank = ink == 0;
         match (blank, start) {
             (true, None) => start = Some(y),
             (false, Some(s)) => {
@@ -693,6 +726,23 @@ mod tests {
             height,
             pixels,
         }
+    }
+
+    #[test]
+    fn vertical_rules_do_not_merge_text_lines() {
+        // Regression: a pane border through every row read as one 330 px line,
+        // the image was shrunk 14x, and nothing was recognised.
+        let mut img = text_rows(20, 16, 6);
+        for y in 0..img.height {
+            img.pixels[y * img.width + 47] = 0;
+        }
+        assert_eq!(text_line_height(&img, 128), Some(16));
+        let cuts = band_cuts(&text_rows(64, 16, 6), 128, 16, 4);
+        let mut ruled = text_rows(64, 16, 6);
+        for y in 0..ruled.height {
+            ruled.pixels[y * ruled.width + 49] = 0;
+        }
+        assert_eq!(band_cuts(&ruled, 128, 16, 4), cuts);
     }
 
     #[test]
