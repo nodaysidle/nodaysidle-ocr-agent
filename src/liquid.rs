@@ -18,7 +18,8 @@ const MAX_CHARS: usize = 6000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiquidClassification {
-    pub kind: ContentKind,
+    /// `None` when Liquid is unsure of the kind: keep the local formatting.
+    pub kind: Option<ContentKind>,
     pub contains_secret: bool,
 }
 
@@ -37,16 +38,17 @@ fn map_choice_to_kind(choice: &str) -> Option<ContentKind> {
 pub fn parse_liquid_response(body: &str) -> Option<LiquidClassification> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     let answers = parsed.get("answers")?.as_object()?;
-    let kind_obj = answers.get("content_kind")?.as_object()?;
-    let choice = kind_obj.get("choice")?.as_str()?;
-    let confidence = kind_obj
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if confidence < 0.55 {
-        return None;
-    }
-    let kind = map_choice_to_kind(choice)?;
+    // The secret verdict stands on its own: an unsure content kind must not discard it.
+    let kind = answers
+        .get("content_kind")
+        .filter(|k| {
+            k.get("confidence")
+                .and_then(Value::as_f64)
+                .is_some_and(|c| c >= 0.55)
+        })
+        .and_then(|k| k.get("choice"))
+        .and_then(Value::as_str)
+        .and_then(map_choice_to_kind);
     let contains_secret = answers
         .get("contains_secret")
         .and_then(|v| v.get("noul"))
@@ -169,17 +171,32 @@ mod tests {
         assert_eq!(
             parse_liquid_response(body),
             Some(LiquidClassification {
-                kind: ContentKind::Code("rust".to_string()),
+                kind: Some(ContentKind::Code("rust".to_string())),
                 contains_secret: true,
             })
         );
     }
 
     #[test]
-    fn rejects_low_confidence_classification() {
+    fn low_confidence_kind_is_dropped_but_secret_verdict_kept() {
         let body =
             r#"{"answers":{"content_kind":{"type":"choice","choice":"python","confidence":0.31}}}"#;
-        assert_eq!(parse_liquid_response(body), None);
+        assert_eq!(
+            parse_liquid_response(body),
+            Some(LiquidClassification {
+                kind: None,
+                contains_secret: false
+            })
+        );
+        let body = r#"{"answers":{"content_kind":{"choice":"prose","confidence":0.4},"contains_secret":{"noul":0.95}}}"#;
+        assert_eq!(
+            parse_liquid_response(body),
+            Some(LiquidClassification {
+                kind: None,
+                contains_secret: true
+            })
+        );
+        assert_eq!(parse_liquid_response(r#"{"error":"x"}"#), None);
     }
 
     #[test]

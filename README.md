@@ -17,7 +17,7 @@ def parse_config(path: str) -> dict:
 
 | | nodaysidle-ocr-agent | `omarchy-capture-text` |
 |---|---|---|
-| OCR time after you release the mouse | **461 ms** | 871 ms |
+| OCR time after you release the mouse | **511 ms** | 837 ms |
 | Character error rate | **3.4 %** | 4.2 % |
 | Code lines with correct indentation | **100 %** | 38 % |
 | Code fences + language (Rust, Python, TS, Go, C/C++, shell, SQL, JSON, YAML, TOML) | yes | no |
@@ -38,6 +38,7 @@ Where the speed and accuracy come from:
   - It is converted to grayscale, and dark themes are inverted to dark-on-light, which lets tesseract skip its second, inverted pass.
   - It is upscaled 2x only when text lines are under 16 px.
   - Tesseract runs single-threaded, because its OpenMP threads cost more than they save on small regions.
+- **Light and dark regions are handled separately.** A dark code block on a light page, or a light dialog over a dark editor, is normalised region by region, so both parts are read.
 - **The layout is rebuilt** from tesseract's word boxes: indentation, column alignment and blank lines, measured in character widths.
 
 ## Install (Arch / Omarchy)
@@ -93,7 +94,7 @@ Options:
 
 - **Selecting.** With Omarchy, the screen freezes, and you can drag a box or click a window to take all of it. Elsewhere it uses `hyprpicker` and `slurp`. Esc cancels quietly.
 - **Notification.** It shows what was copied ("Copied rust code · 42 words"), a three-line preview, and a warning when OCR confidence is low. Failures always notify, with the real reason, for example "install tesseract-data-deu".
-- **`--paste`.** It remembers the window focused at launch, and pastes there with Omarchy's universal paste (Ctrl+Shift+V in terminals, Ctrl+V elsewhere), or with `wtype` as a fallback. It never presses Enter. If focus moved to another window, it refuses, and the text stays on the clipboard.
+- **`--paste`.** It remembers the window focused at launch, and pastes there with Omarchy's universal paste (Ctrl+Shift+V in terminals, Ctrl+V elsewhere), or with `wtype` as a fallback. It never presses Enter. If focus moved to another window, or no window was focused when you started, it refuses, and the text stays on the clipboard.
 - **Scripting.** `nodaysidle-ocr-agent --image shot.png --stdout` (or `--image -` on stdin) prints the result and touches nothing else.
 - **One at a time.** A second press while a capture is open is ignored.
 - **Exit codes.** 0 on success or cancel, 2 when no text was found, 1 on any other error.

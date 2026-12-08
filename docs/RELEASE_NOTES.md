@@ -7,11 +7,11 @@
 
   | | v0.2 | `omarchy-capture-text` | v0.3 |
   |---|---|---|---|
-  | Time | 1062 ms | 871 ms | 461 ms |
+  | Time | 1037 ms | 837 ms | 511 ms |
   | Character errors | 4.6 % | 4.2 % | 3.4 % |
   | Code indentation correct | 38 % | 38 % | 100 % |
 
-  Capture is raw PPM. Grayscale conversion, dark-theme inversion and a 2x upscale (only for text under 16 px) are done in Rust. Tesseract runs single-threaded without its inverted second pass.
+  Capture is raw PPM. Grayscale conversion, dark-theme inversion and a 2x upscale (only for text under 16 px) are done in Rust. Tesseract runs single-threaded without its inverted second pass. Selections that mix light and dark backgrounds are inverted region by region, so both parts are read.
 - **Indentation and alignment are rebuilt** from tesseract's word boxes: indent depth, column alignment and blank lines. Tokens that tesseract splits, such as `json.load (handle)`, are rejoined.
 - **Code cleanup:** `—` becomes `->` or `--`, curly quotes become straight, a lone `¥` becomes `}`, and rustc's `-->` pointer is repaired. Fences grow past any backticks inside the text. Go, C/C++, SQL and YAML are detected locally.
 - **Secrets:** API keys, tokens, private keys, JWTs and `password=` assignments are copied with `wl-copy --sensitive`, kept out of the notification, and never sent to Liquid.
@@ -19,9 +19,12 @@
 - **Selection:** Omarchy's `omarchy-capture-region` is used, so you can drag a box or click a window. It falls back to `hyprpicker` + `slurp`. The freeze is cleaned up on every exit path.
 - **`--paste`** (`--inject` still works) pastes into the window that was focused when you started, through Omarchy's universal paste with a `wtype` fallback. It refuses if focus moved, and never presses Enter. **The herdr and tmux pane injection is removed.**
 - **Notifications** show the kind, word count, a preview, a low-confidence warning and the paste result. Missing tools and language packs are reported before the screen freezes.
-- **Liquid:** the key and text go to `curl` on stdin, not argv. The clipboard is filled before the network call, and the budget is 2.5 s.
+- **Liquid:** the key and text go to `curl` on stdin, not argv. The clipboard is filled before the network call, and the budget is 2.5 s. Until Liquid has answered, the copy is marked sensitive, so a secret only Liquid spots never reaches clipboard history. Its secret verdict counts even when it is unsure of the language.
+- **No frozen screen left behind.** The picker runs in its own process group, and on timeout, failure, Ctrl+C or SIGTERM the whole group, freeze included, is killed.
+- **`--image` accepts PNG** with the same preprocessing as a live capture, and rejects input that isn't an image with a clear message.
 - **`--image PATH|-`** OCRs a file or stdin. With `--stdout` it only prints.
-- Tests grew from 17 to 58, including layout fixtures that need no screen.
+- **The release tarball now includes `LICENSE` and `README.md`**, which `PKGBUILD.bin` installs. The v0.2.0 tarball lacked them.
+- Tests grew from 17 to 67, including layout fixtures that need no screen.
 
 ## v0.2.0: Liquid classifier (2026-11-17)
 

@@ -1,9 +1,11 @@
 //! One way to run an external tool: bounded time, no orphans, no pipe deadlocks.
 //!
 //! Every child is spawned with `kill_on_drop`, so a timeout or an early return
-//! never leaves a process behind (a stuck `hyprpicker` freeze, a runaway
-//! `tesseract`). Stdin is written while stdout/stderr are drained, so large
-//! images cannot deadlock against a full output pipe.
+//! never leaves it behind (a runaway `tesseract`). Scripts that start their own
+//! helpers (the picker's `hyprpicker` freeze and `slurp`) run in their own
+//! process group, and the whole group is killed unless the script succeeds.
+//! Stdin is written while stdout/stderr are drained, so large images cannot
+//! deadlock against a full output pipe.
 
 use crate::error::{last_non_empty_line, OcrError};
 use std::process::{ExitStatus, Stdio};
@@ -39,6 +41,34 @@ pub struct Proc {
     input: Option<Vec<u8>>,
     timeout: Duration,
     daemonizes: bool,
+    own_group: bool,
+}
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+pub const SIGTERM: i32 = 15;
+
+/// Send `sig` to a process (`pid > 0`) or a process group (`pid < 0`).
+pub fn send_signal(pid: i32, sig: i32) {
+    if pid != 0 && pid != -1 {
+        // SAFETY: kill(2) has no memory effects; 0 and -1 (own group, everything) are refused above.
+        unsafe {
+            kill(pid, sig);
+        }
+    }
+}
+
+/// Kills a child's whole process group when dropped, unless disarmed.
+struct GroupKill(Option<i32>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            send_signal(-pgid, SIGTERM);
+        }
+    }
 }
 
 pub fn cmd(program: &'static str) -> Proc {
@@ -49,6 +79,7 @@ pub fn cmd(program: &'static str) -> Proc {
         input: None,
         timeout: Duration::from_secs(10),
         daemonizes: false,
+        own_group: false,
     }
 }
 
@@ -102,6 +133,14 @@ impl Proc {
         self
     }
 
+    /// Run in a new process group, and kill the whole group (including anything
+    /// the program started in the background) on timeout, failure or drop. On
+    /// success the group is left alone: what it started is the caller's now.
+    pub fn own_process_group(mut self) -> Self {
+        self.own_group = true;
+        self
+    }
+
     /// Spawn a child for a long-running helper (the freeze overlay). Output is discarded.
     pub fn spawn_background(self) -> Result<Child, OcrError> {
         Command::new(self.program)
@@ -117,7 +156,11 @@ impl Proc {
 
     pub async fn run(self) -> Result<Output, OcrError> {
         let program = self.program;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        if self.own_group {
+            command.process_group(0);
+        }
+        let mut child = command
             .args(&self.args)
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .stdin(if self.input.is_some() {
@@ -134,6 +177,12 @@ impl Proc {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| spawn_error(program, &e))?;
+        // Declared after `child`, so it drops first: the group dies before kill_on_drop reaps.
+        let mut group = GroupKill(
+            self.own_group
+                .then(|| child.id().and_then(|id| i32::try_from(id).ok()))
+                .flatten(),
+        );
 
         let stdin = child.stdin.take();
         let input = self.input;
@@ -196,20 +245,83 @@ impl Proc {
             }
         };
 
-        match tokio::time::timeout(self.timeout, work).await {
+        let result = match tokio::time::timeout(self.timeout, work).await {
             Ok(result) => result,
             Err(_) => Err(OcrError::Timeout {
                 name: program,
                 seconds,
             }),
+        };
+        if result.as_ref().is_ok_and(|out| out.status.success()) {
+            group.0 = None;
         }
-        // `child` drops here: kill_on_drop reaps anything still running after a timeout.
+        result
+        // `group` then `child` drop here: on failure the group gets SIGTERM, and
+        // kill_on_drop reaps the direct child if it is still running.
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alive(pid: i32) -> bool {
+        // kill(pid, 0) succeeds while the process exists (zombies included until reaped).
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    fn read_pid(path: &std::path::Path) -> i32 {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn timeout_kills_background_helpers_of_a_grouped_script() {
+        // The picker script backgrounds a freeze, then blocks on slurp. A timeout
+        // used to SIGKILL only the script and orphan the freeze.
+        let dir = std::env::temp_dir().join(format!("proc-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("bg.pid");
+        let script = format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display());
+        let err = cmd("sh")
+            .args(["-c", &script])
+            .own_process_group()
+            .timeout_ms(400)
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OcrError::Timeout { .. }));
+        let bg = read_pid(&pidfile);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let survived = alive(bg)
+            && !std::fs::read_to_string(format!("/proc/{bg}/stat"))
+                .is_ok_and(|s| s.contains(") Z "));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!survived, "background helper outlived the timeout");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn successful_grouped_script_keeps_its_background_helper() {
+        let dir = std::env::temp_dir().join(format!("proc-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("bg.pid");
+        let script = format!("sleep 30 >/dev/null 2>&1 & echo $! > {}", pidfile.display());
+        cmd("sh")
+            .args(["-c", &script])
+            .own_process_group()
+            .daemonizes()
+            .run()
+            .await
+            .unwrap();
+        let bg = read_pid(&pidfile);
+        let kept = alive(bg);
+        send_signal(bg, SIGTERM);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept, "the freeze must survive until the caller ends it");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn daemonizing_tool_does_not_block_on_inherited_stderr() {

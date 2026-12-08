@@ -54,15 +54,25 @@ fn runtime_dir() -> PathBuf {
 }
 
 /// One capture at a time: a double keypress must not stack two freezes and pickers.
-fn acquire_instance_lock(dir: &Path) -> Option<std::fs::File> {
+/// `Ok(None)` when another capture holds the lock.
+fn acquire_instance_lock(dir: &Path) -> Result<Option<std::fs::File>, OcrError> {
+    let path = dir.join("way-ocr-agent.lock");
+    let io_err = |e: std::io::Error| OcrError::Io {
+        context: format!("Failed to lock {}", path.display()),
+        detail: e.to_string(),
+    };
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(dir.join("way-ocr-agent.lock"))
-        .ok()?;
-    file.try_lock().ok().map(|()| file)
+        .open(&path)
+        .map_err(io_err)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(io_err(e)),
+    }
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>, OcrError> {
@@ -83,10 +93,8 @@ fn read_image(path: &Path) -> Result<Vec<u8>, OcrError> {
 async fn preflight(cli: &Cli, lang: &str, scripted: bool) -> Result<(), OcrError> {
     let mut required: Vec<&'static str> = Vec::new();
     if cli.image.is_none() {
-        required.push("grim");
-        if !on_path("omarchy-capture-region") {
-            required.push("slurp");
-        }
+        // omarchy-capture-region runs slurp too, and fails quietly without it.
+        required.extend(["grim", "slurp"]);
     }
     if !scripted {
         required.push("wl-copy");
@@ -174,28 +182,39 @@ async fn run(cli: &Cli, scripted: bool) -> Result<(), OcrError> {
         eprintln!("debug: kind {}, secret {:?}", kind.label(), secret);
     }
 
+    let liquid_key = std::env::var("LIQUID_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty() && !cli.raw && !cli.no_ai && secret.is_none());
+
     // Clipboard first, so the classifier's network round trip never delays it.
+    // While Liquid may still call it a secret, the copy is sensitive: clipboard
+    // history records each copy as it happens, and a later copy cannot take it back.
     let mut copied = if scripted {
         Ok(())
     } else {
-        clipboard::copy(&text, secret.is_some()).await
+        clipboard::copy(&text, secret.is_some() || liquid_key.is_some()).await
     };
 
-    let api_key = std::env::var("LIQUID_API_KEY").ok();
-    if let Some(key) = api_key.filter(|_| !cli.raw && !cli.no_ai && secret.is_none()) {
-        if let Some(verdict) = classify_with_liquid(&layout.text, &key).await {
-            let mut changed = false;
-            if verdict.kind != kind {
-                (text, kind) = CodeFormatter::format_layout(&layout, Some(verdict.kind));
-                changed = true;
+    if let Some(key) = liquid_key {
+        let verdict = classify_with_liquid(&layout.text, &key).await;
+        let mut reformatted = false;
+        if let Some(verdict) = &verdict {
+            if let Some(liquid_kind) = verdict.kind.clone().filter(|k| *k != kind) {
+                (text, kind) = CodeFormatter::format_layout(&layout, Some(liquid_kind));
+                reformatted = true;
             }
             if verdict.contains_secret {
                 secret = Some("secret");
-                changed = true;
             }
-            if changed && !scripted && copied.is_ok() {
-                copied = clipboard::copy(&text, secret.is_some()).await;
-            }
+        }
+        if debug {
+            eprintln!("debug: liquid {verdict:?}");
+        }
+        // Judged clean (or Liquid failed and the local verdict stands): copy once more,
+        // non-sensitive, so it reaches history. A secret stays sensitive, re-copied
+        // only if Liquid changed its formatting.
+        if !scripted && copied.is_ok() && (secret.is_none() || reformatted) {
+            copied = clipboard::copy(&text, secret.is_some()).await;
         }
     }
 
@@ -229,6 +248,29 @@ async fn maybe_paste(cli: &Cli, target: Option<&paste::Window>) -> PasteOutcome 
     }
 }
 
+/// Resolves with the shell exit code for the first SIGINT or SIGTERM.
+async fn shutdown_signal() -> i32 {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut int), Ok(mut term)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = int.recv() => 130,
+        _ = term.recv() => 143,
+    }
+}
+
+async fn report(err: &OcrError, scripted: bool) {
+    let msg = err.notification_message();
+    eprintln!("{} {msg}", "error:".red().bold());
+    if !scripted {
+        notify::send(&notify::error(&msg)).await;
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
@@ -236,26 +278,35 @@ async fn main() {
 
     let _lock = if cli.image.is_none() {
         match acquire_instance_lock(&runtime_dir()) {
-            Some(lock) => Some(lock),
-            None => {
+            Ok(Some(lock)) => Some(lock),
+            // A second keypress while a capture is open: nothing to report.
+            Ok(None) => {
                 eprintln!("nodaysidle-ocr-agent is already running");
                 return;
+            }
+            Err(err) => {
+                report(&err, scripted).await;
+                std::process::exit(err.exit_code());
             }
         }
     } else {
         None
     };
 
-    if let Err(err) = run(&cli, scripted).await {
-        if err == OcrError::Cancelled {
-            return;
+    // On SIGINT/SIGTERM drop the pipeline instead of dying in place, so the
+    // freeze, the picker and every child are torn down by their destructors.
+    let outcome = tokio::select! {
+        result = run(&cli, scripted) => Ok(result),
+        code = shutdown_signal() => Err(code),
+    };
+    // The select! has finished, so the pipeline future and its guards are dropped.
+    match outcome {
+        Err(code) => std::process::exit(code),
+        Ok(Ok(())) | Ok(Err(OcrError::Cancelled)) => {}
+        Ok(Err(err)) => {
+            report(&err, scripted).await;
+            std::process::exit(err.exit_code());
         }
-        let msg = err.notification_message();
-        eprintln!("{} {msg}", "error:".red().bold());
-        if !scripted {
-            notify::send(&notify::error(&msg)).await;
-        }
-        std::process::exit(err.exit_code());
     }
 }
 
@@ -278,13 +329,14 @@ mod tests {
     fn single_instance_lock_blocks_second_acquire() {
         let dir = std::env::temp_dir().join(format!("way-ocr-lock-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let first = acquire_instance_lock(&dir);
-        let second = acquire_instance_lock(&dir);
+        let first = acquire_instance_lock(&dir).unwrap();
+        let second = acquire_instance_lock(&dir).unwrap();
         drop(first);
-        let third = acquire_instance_lock(&dir);
+        let third = acquire_instance_lock(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(second.is_none());
         assert!(third.is_some());
+        assert!(acquire_instance_lock(Path::new("/nonexistent/dir")).is_err());
     }
 
     #[test]

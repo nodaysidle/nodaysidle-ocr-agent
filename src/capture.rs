@@ -8,7 +8,7 @@
 //! every path, including errors and cancellation.
 
 use crate::error::OcrError;
-use crate::proc::cmd;
+use crate::proc::{cmd, send_signal, SIGTERM};
 use tokio::process::Child;
 
 const PICKER: &str = "omarchy-capture-region";
@@ -21,10 +21,6 @@ enum Freeze {
     Pid(i32),
 }
 
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
 impl Drop for Freeze {
     fn drop(&mut self) {
         match self {
@@ -33,12 +29,7 @@ impl Drop for Freeze {
             Self::Child(child) => {
                 let _ = child.start_kill();
             }
-            Self::Pid(pid) => {
-                // SAFETY: kill(2) with a PID reported by the picker for the freeze it started.
-                unsafe {
-                    kill(*pid, 15);
-                }
-            }
+            Self::Pid(pid) => send_signal(*pid, SIGTERM),
         }
     }
 }
@@ -94,13 +85,20 @@ pub fn is_geometry(s: &str) -> bool {
 async fn pick_with_omarchy() -> Result<(Freeze, String), OcrError> {
     let output = cmd(PICKER)
         .args(["smart", "--keep-freeze"])
+        // The script backgrounds hyprpicker and slurp: on timeout or failure kill them all.
+        .own_process_group()
         .timeout_ms(SELECTION_TIMEOUT_MS)
         .run()
         .await?;
     let (pid, geometry) = parse_picker_output(&String::from_utf8_lossy(&output.stdout));
     let freeze = pid.map_or(Freeze::None, Freeze::Pid);
-    if !output.status.success() {
-        return Err(OcrError::Cancelled);
+    match output.status.code() {
+        Some(0) => {}
+        Some(1) => return Err(OcrError::Cancelled), // Esc, or an empty selection
+        _ => {
+            output.success_or_tool(PICKER)?;
+            return Err(OcrError::Cancelled);
+        }
     }
     match geometry {
         Some(g) => Ok((freeze, g)),

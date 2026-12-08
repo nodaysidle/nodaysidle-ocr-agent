@@ -29,7 +29,7 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
   - The clipboard is filled before the network call.
   - Liquid is skipped when a local secret is found.
   - The time budget is 2.5 s.
-- Tests: 58 (46 lib, 3 bin, 9 formatter). clippy `-D warnings` and fmt are clean.
+- Tests: 67 (55 lib, 3 bin, 9 formatter). Independent review findings fixed (Liquid history leak, picker process group, secret verdict, paste with no target, mixed light/dark regions). clippy `-D warnings` and fmt are clean.
 - Memory updated: Monstar is a terminal emulator, herdr is gone, corgi is out of scope.
 
 ## Left

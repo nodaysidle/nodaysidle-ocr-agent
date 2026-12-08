@@ -271,6 +271,72 @@ pub fn encode_pgm(img: &Gray) -> Vec<u8> {
 }
 
 /// Prepare captured bytes for OCR. Non-PNM input passes through unchanged.
+const TILE: usize = 32;
+
+/// Median grey of each `TILE`×`TILE` tile. Text covers well under half of a
+/// tile, so the median is the background there.
+fn tile_medians(img: &Gray) -> Vec<u8> {
+    let mut out = Vec::new();
+    for ty in (0..img.height).step_by(TILE) {
+        for tx in (0..img.width).step_by(TILE) {
+            let mut hist = [0u64; 256];
+            let mut n = 0u64;
+            for y in ty..(ty + TILE).min(img.height) {
+                let row = &img.pixels[y * img.width..(y + 1) * img.width];
+                for &p in &row[tx..(tx + TILE).min(img.width)] {
+                    hist[p as usize] += 1;
+                    n += 1;
+                }
+            }
+            out.push(median(&hist, n));
+        }
+    }
+    out
+}
+
+/// When the selection holds both dark and light backgrounds (a dark code block
+/// on a light page, a light dialog over a dark editor), the grey halfway between
+/// them. `None` when one polarity covers the region.
+fn mixed_background_cutoff(medians: &[u8]) -> Option<u8> {
+    let (dark, light): (Vec<u8>, Vec<u8>) = medians.iter().partition(|&&m| m < 128);
+    let minority = dark.len().min(light.len());
+    if minority < 4 || minority * 50 < medians.len() {
+        return None;
+    }
+    let mean = |v: &[u8]| v.iter().map(|&m| m as u64).sum::<u64>() / v.len() as u64;
+    Some(((mean(&dark) + mean(&light)) / 2) as u8)
+}
+
+/// Invert only the pixels whose neighbourhood is dark, so every region ends up
+/// dark-on-light. The neighbourhood mean (an integral image, one pass) tracks
+/// the region boundary to within the ink's pull on it.
+fn invert_dark_regions(img: &mut Gray, cutoff: u8) {
+    const RADIUS: usize = 24;
+    let (w, h) = (img.width, img.height);
+    let mut integral = vec![0u32; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row_sum = 0u32;
+        for x in 0..w {
+            row_sum += img.pixels[y * w + x] as u32;
+            integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + row_sum;
+        }
+    }
+    for y in 0..h {
+        let (y0, y1) = (y.saturating_sub(RADIUS), (y + RADIUS + 1).min(h));
+        for x in 0..w {
+            let (x0, x1) = (x.saturating_sub(RADIUS), (x + RADIUS + 1).min(w));
+            let sum = integral[y1 * (w + 1) + x1] + integral[y0 * (w + 1) + x0]
+                - integral[y0 * (w + 1) + x1]
+                - integral[y1 * (w + 1) + x0];
+            let area = ((y1 - y0) * (x1 - x0)) as u32;
+            if sum < cutoff as u32 * area {
+                let p = &mut img.pixels[y * w + x];
+                *p = 255 - *p;
+            }
+        }
+    }
+}
+
 pub fn prepare(bytes: &[u8]) -> Prepared {
     let Some(mut img) = parse_pnm(bytes).or_else(|| decode_png(bytes)) else {
         return Prepared {
@@ -300,16 +366,22 @@ pub fn prepare(bytes: &[u8]) -> Prepared {
         };
     }
 
-    let inverted = median(&hist, total) < 128;
-    let mut threshold = otsu(&hist, total);
-    if inverted {
-        for p in img.pixels.iter_mut() {
-            *p = 255 - *p;
+    // After this, text is dark on a light background everywhere, and `threshold`
+    // separates ink (at or below it) from background.
+    let (inverted, threshold) = match mixed_background_cutoff(&tile_medians(&img)) {
+        Some(cutoff) => {
+            invert_dark_regions(&mut img, cutoff);
+            (true, otsu(&histogram(&img.pixels), total))
         }
-        threshold = 255 - threshold;
-        // Ink is now dark: everything at or below the mirrored threshold.
-        threshold = threshold.saturating_sub(1);
-    }
+        None if median(&hist, total) < 128 => {
+            for p in img.pixels.iter_mut() {
+                *p = 255 - *p;
+            }
+            // Mirror the threshold; ink is now everything at or below it.
+            (true, (255 - otsu(&hist, total)).saturating_sub(1))
+        }
+        None => (false, otsu(&hist, total)),
+    };
 
     let line_px = text_line_height(&img, threshold);
     let scale = match line_px {
@@ -426,6 +498,46 @@ mod tests {
             .flat_map(|i| if i % 7 == 0 { [220; 3] } else { [20; 3] })
             .collect();
         assert!(prepare(&encode_png(40, 40, png::ColorType::Rgb, &rgb)).normalized);
+    }
+
+    #[test]
+    fn mixed_light_and_dark_regions_both_become_dark_on_light() {
+        // Top half: light page with dark text rows. Bottom half: dark code block with light text.
+        let img = ppm(160, 160, |x, y| {
+            let text = (y % 16) < 6 && x % 8 < 5;
+            match (y < 80, text) {
+                (true, false) => [240; 3],
+                (true, true) => [20; 3],
+                (false, false) => [17, 17, 27],
+                (false, true) => [214, 218, 232],
+            }
+        });
+        let prepared = prepare(&img);
+        assert!(prepared.inverted);
+        let out = parse_pnm(&prepared.data).unwrap();
+        let half = |rows: std::ops::Range<usize>| -> Vec<u8> {
+            rows.flat_map(|y| out.pixels[y * out.width..(y + 1) * out.width].to_vec())
+                .collect()
+        };
+        let s = prepared.scale as usize;
+        // Rows clear of the boundary (the local window reaches 24 px across it).
+        for part in [half(0..40 * s), half(120 * s..160 * s)] {
+            let light = part.iter().filter(|&&p| p > 128).count();
+            assert!(light * 10 > part.len() * 6, "background must be light");
+            assert!(part.iter().any(|&p| p < 64), "ink must be dark");
+        }
+    }
+
+    #[test]
+    fn single_theme_images_do_not_take_the_mixed_path() {
+        let medians = vec![240u8; 100];
+        assert_eq!(mixed_background_cutoff(&medians), None);
+        let mut few_dark = vec![240u8; 100];
+        few_dark[..3].fill(20); // a dark button or two is not a dark region
+        assert_eq!(mixed_background_cutoff(&few_dark), None);
+        let mut half = vec![240u8; 100];
+        half[..50].fill(20);
+        assert_eq!(mixed_background_cutoff(&half), Some(130));
     }
 
     #[test]

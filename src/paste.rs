@@ -100,6 +100,13 @@ async fn wtype_paste() -> Result<(), String> {
 /// Paste the clipboard into `target` (the window focused at launch).
 pub async fn paste_into(target: Option<&Window>) -> PasteOutcome {
     let Some(target) = target else {
+        // On Hyprland a missing target means nothing was focused (or hyprctl failed)
+        // at launch: a window that appears during selection is not where the user started.
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            return PasteOutcome::Failed {
+                reason: "no window was focused when you started".to_string(),
+            };
+        }
         // Not on Hyprland: paste into whatever is focused.
         return match wtype_paste().await {
             Ok(()) => PasteOutcome::Pasted {
