@@ -274,6 +274,17 @@ impl CodeFormatter {
             return code("go");
         }
 
+        // 5a. Shell `export NAME=value` (before TypeScript, which also has `export`)
+        let shell_export = lines.iter().any(|l| {
+            l.trim_start()
+                .strip_prefix("export ")
+                .and_then(|rest| rest.split_once('='))
+                .is_some_and(|(name, _)| Self::is_ident(name))
+        });
+        if shell_export {
+            return code("bash");
+        }
+
         // 5. TypeScript / JavaScript before Python (handles `import { ... } from '...'`)
         let has_js_import =
             Self::has_line_prefix(&lines, &["import {", "import * as ", "import type "])
@@ -281,7 +292,20 @@ impl CodeFormatter {
         let has_js_decl =
             Self::has_line_prefix(
                 &lines,
-                &["const ", "function ", "export ", "interface ", "type "],
+                &[
+                    "const ",
+                    "function ",
+                    "export const ",
+                    "export function ",
+                    "export default ",
+                    "export class ",
+                    "export interface ",
+                    "export type ",
+                    "export async ",
+                    "export {",
+                    "interface ",
+                    "type ",
+                ],
             ) && (trimmed.contains('=') || trimmed.contains('{') || trimmed.contains('('));
         if has_js_import
             || has_js_decl
@@ -406,6 +430,22 @@ impl CodeFormatter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_exports_are_bash_and_js_exports_stay_typescript() {
+        let bash = ContentKind::Code("bash".into());
+        let ts = ContentKind::Code("typescript".into());
+        assert_eq!(
+            CodeFormatter::detect_kind("export GITHUB_TOKEN=abc\nexport PATH=$PATH:/x"),
+            bash
+        );
+        assert_eq!(CodeFormatter::detect_kind("export const x = 1;"), ts);
+        assert_eq!(
+            CodeFormatter::detect_kind("export default function App() {}"),
+            ts
+        );
+        assert_eq!(CodeFormatter::detect_kind("export { a, b };"), ts);
+    }
 
     #[test]
     fn code_glyph_fixes() {

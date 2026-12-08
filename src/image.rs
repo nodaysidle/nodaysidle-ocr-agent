@@ -1,6 +1,7 @@
-//! In-memory image preparation for tesseract, with no image crates.
+//! In-memory image preparation for tesseract.
 //!
-//! grim streams a binary PPM (no PNG encode/decode). Here it becomes an 8-bit
+//! grim streams a binary PPM (no PNG encode/decode); `--image` files may also be
+//! PNG, decoded with the `png` crate. Either way the image becomes an 8-bit
 //! grayscale PGM with dark text on a light background (dark themes are
 //! inverted once here, so tesseract can skip its per-line inverted retry), and
 //! is upscaled 2x only when the text is small enough for that to help.
@@ -84,10 +85,74 @@ pub fn parse_pnm(bytes: &[u8]) -> Option<Gray> {
             .as_chunks::<3>()
             .0
             .iter()
-            .map(|p| ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000) as u8)
+            .map(|p| luma(p[0], p[1], p[2]))
             .collect()
     };
     Some(Gray {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Whether `bytes` start like an image format tesseract (leptonica) reads.
+pub fn looks_like_image(bytes: &[u8]) -> bool {
+    const MAGIC: &[&[u8]] = &[
+        b"\x89PNG",
+        b"\xff\xd8\xff",
+        b"GIF8",
+        b"BM",
+        b"II*\0",
+        b"MM\0*",
+        b"P1",
+        b"P2",
+        b"P3",
+        b"P4",
+        b"P5",
+        b"P6",
+    ];
+    let webp = bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    webp || MAGIC.iter().any(|m| bytes.starts_with(m))
+}
+
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((299 * r as u32 + 587 * g as u32 + 114 * b as u32) / 1000) as u8
+}
+
+/// Decode a PNG to 8-bit luma. Transparent pixels are composited onto white,
+/// the usual page colour, so text on a transparent background keeps its contrast.
+pub fn decode_png(bytes: &[u8]) -> Option<Gray> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..frame.buffer_size()];
+    let over_white = |v: u8, a: u8| ((v as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8;
+    let pixels: Vec<u8> = match frame.color_type {
+        png::ColorType::Grayscale => data.to_vec(),
+        png::ColorType::GrayscaleAlpha => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| over_white(p[0], p[1]))
+            .collect(),
+        png::ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| luma(p[0], p[1], p[2]))
+            .collect(),
+        png::ColorType::Rgba => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| over_white(luma(p[0], p[1], p[2]), p[3]))
+            .collect(),
+        png::ColorType::Indexed => return None,
+    };
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    (width > 0 && height > 0 && pixels.len() == width * height).then_some(Gray {
         width,
         height,
         pixels,
@@ -207,7 +272,7 @@ pub fn encode_pgm(img: &Gray) -> Vec<u8> {
 
 /// Prepare captured bytes for OCR. Non-PNM input passes through unchanged.
 pub fn prepare(bytes: &[u8]) -> Prepared {
-    let Some(mut img) = parse_pnm(bytes) else {
+    let Some(mut img) = parse_pnm(bytes).or_else(|| decode_png(bytes)) else {
         return Prepared {
             data: bytes.to_vec(),
             scale: 1,
@@ -312,12 +377,55 @@ mod tests {
     }
 
     #[test]
-    fn non_pnm_passes_through() {
-        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
-        let prepared = prepare(&png);
-        assert_eq!(prepared.data, png);
+    fn unknown_formats_pass_through() {
+        let jpeg = b"\xff\xd8\xff\xe0rest".to_vec();
+        let prepared = prepare(&jpeg);
+        assert_eq!(prepared.data, jpeg);
         assert!(prepared.has_ink);
         assert!(!prepared.normalized);
+    }
+
+    fn encode_png(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, width, height);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(data).unwrap();
+        out
+    }
+
+    #[test]
+    fn image_magic_is_recognised() {
+        assert!(looks_like_image(b"\x89PNG\r\n"));
+        assert!(looks_like_image(b"\xff\xd8\xff\xe0"));
+        assert!(looks_like_image(b"RIFF\0\0\0\0WEBPVP8 "));
+        assert!(!looks_like_image(b"hello\n"));
+        assert!(!looks_like_image(b""));
+    }
+
+    #[test]
+    fn png_decodes_to_luma_like_ppm() {
+        let rgb: Vec<u8> = (0..12).flat_map(|i| [i * 20, 255 - i * 20, 7]).collect();
+        let from_png = decode_png(&encode_png(4, 3, png::ColorType::Rgb, &rgb)).unwrap();
+        let mut ppm = b"P6\n4 3\n255\n".to_vec();
+        ppm.extend_from_slice(&rgb);
+        assert_eq!(from_png.pixels, parse_pnm(&ppm).unwrap().pixels);
+        assert_eq!((from_png.width, from_png.height), (4, 3));
+    }
+
+    #[test]
+    fn transparent_png_pixels_become_white() {
+        let rgba = [0, 0, 0, 255, 0, 0, 0, 0];
+        let img = decode_png(&encode_png(2, 1, png::ColorType::Rgba, &rgba)).unwrap();
+        assert_eq!(img.pixels, vec![0, 255]);
+    }
+
+    #[test]
+    fn png_input_is_normalized() {
+        let rgb: Vec<u8> = (0..40 * 40)
+            .flat_map(|i| if i % 7 == 0 { [220; 3] } else { [20; 3] })
+            .collect();
+        assert!(prepare(&encode_png(40, 40, png::ColorType::Rgb, &rgb)).normalized);
     }
 
     #[test]

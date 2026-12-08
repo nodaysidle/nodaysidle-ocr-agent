@@ -114,6 +114,11 @@ async fn run(cli: &Cli, scripted: bool) -> Result<(), OcrError> {
     if image_bytes.is_empty() {
         return Err(OcrError::BadImage("empty input".to_string()));
     }
+    if !image::looks_like_image(&image_bytes) {
+        return Err(OcrError::BadImage(
+            "not a PNG, JPEG, GIF, BMP, TIFF, WebP or PNM image".to_string(),
+        ));
+    }
 
     let debug = std::env::var_os("NODAYSIDLE_OCR_DEBUG").is_some();
     let started = std::time::Instant::now();
@@ -165,6 +170,9 @@ async fn run(cli: &Cli, scripted: bool) -> Result<(), OcrError> {
     } else {
         CodeFormatter::format_layout(&layout, None)
     };
+    if debug {
+        eprintln!("debug: kind {}, secret {:?}", kind.label(), secret);
+    }
 
     // Clipboard first, so the classifier's network round trip never delays it.
     let mut copied = if scripted {
