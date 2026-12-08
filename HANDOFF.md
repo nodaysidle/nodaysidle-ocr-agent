@@ -29,13 +29,13 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
   - The clipboard is filled before the network call.
   - Liquid is skipped when a local secret is found.
   - The time budget is 2.5 s.
-- Tests: 67 (55 lib, 3 bin, 9 formatter). Independent review findings fixed (Liquid history leak, picker process group, secret verdict, paste with no target, mixed light/dark regions). clippy `-D warnings` and fmt are clean.
+- Tests: 72 (60 lib, 3 bin, 9 formatter). Independent review findings fixed (Liquid history leak, picker process group, secret verdict, paste with no target, mixed light/dark regions). clippy `-D warnings` and fmt are clean.
 - Memory updated: Monstar is a terminal emulator, herdr is gone, corgi is out of scope.
 
 ## Left
 
 1. **Owner check.** Press SUPER+SHIFT+O and drag over real text, including once with `--paste` from Monstar. No human drag has been done yet. Every automated run used `--image`, fake pickers, or a real hyprpicker freeze with a fixed geometry.
-2. **Vault note.** Update `wiki/concepts/Nodaysidle-OCR-Agent.md` via the claude-obsidian save skill. The vault already has 4 lint issues that are not from this work; leave them alone and report them.
+2. **Vault commit.** The vault note was saved on 2026-12-08 (operation `save-20261208-ocr-agent-v030`: OCR page, index, log, hot cache) but is not committed. The vault's rule is that lint must report 0 issues before a commit. The 4 remaining issues are stale Cascade V3 claim-ledger sources (`refresh_due` 2026-12-07), which are outside this project. Commit once they are resolved, or once the owner allows committing past them.
 
 ## Released
 
@@ -50,6 +50,7 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 - Review fixes are in `5e77b38`.
 - Large text is shrunk toward 14–24 px lines. Tall regions are read in parallel bands: a full window takes 0.85 s instead of 3.7 s.
 - PNG `--image` input gets the same preprocessing.
+- Vertical rules (pane borders, scrollbars) no longer merge every row into one text line (`8c89d3e`). This was found by a real-capture run.
 - Installed: `~/.local/bin/nodaysidle-ocr-agent` 0.3.0. `way-ocr-agent` is now a symlink.
 
 ## Open questions
