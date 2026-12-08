@@ -34,8 +34,11 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 
 ## Left
 
-1. **Owner check.** Press SUPER+SHIFT+O and drag over real text, including once with `--paste` from Monstar. No human drag has been done yet. Every automated run used `--image`, fake pickers, or a real hyprpicker freeze with a fixed geometry.
-2. **Vault commit.** The vault note was saved on 2026-12-08 (operation `save-20261208-ocr-agent-v030`: OCR page, index, log, hot cache) but is not committed. The vault's rule is that lint must report 0 issues before a commit. The 4 remaining issues are stale Cascade V3 claim-ledger sources (`refresh_due` 2026-12-07), which are outside this project. Commit once they are resolved, or once the owner allows committing past them.
+1. **Owner check.** Press SUPER+SHIFT+O and drag over real text. No human drag has been done yet. Automated runs used `--image`, fake pickers, or a real hyprpicker freeze with a fixed geometry. Already confirmed live:
+   - The bind is active (`hyprctl binds -j`: key O, modmask 65).
+   - Liquid returns a verdict in about 0.45 s.
+   - `--paste` from a scratch Monstar window lands byte-identical to the clipboard, with no Enter.
+2. **Vault commit.** The vault note was saved on 2026-12-08 (operations `save-20261208-ocr-agent-v030` and `-checks`: OCR page, index, log, hot cache) but is not committed. The vault's rule is that lint must report 0 issues before a commit. The 4 remaining issues are stale Cascade V3 claim-ledger sources (`refresh_due` 2026-12-07), which are outside this project. Commit once they are resolved, or once the owner allows committing past them.
 
 ## Released
 
