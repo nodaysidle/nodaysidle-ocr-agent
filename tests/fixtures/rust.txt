@@ -1,0 +1,12 @@
+pub fn checksum(bytes: &[u8]) -> u32 {
+    let mut total: u32 = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if index % 2 == 0 {
+            total = total.wrapping_add(u32::from(*byte));
+        } else {
+            total ^= u32::from(*byte) << 8;
+        }
+    }
+    println!("checksum = {total:#x}");
+    total
+}

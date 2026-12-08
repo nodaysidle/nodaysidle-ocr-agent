@@ -1,0 +1,159 @@
+//! Local, instant detection of credentials in recognised text.
+//!
+//! A hit makes the clipboard copy `--sensitive` (clipboard managers skip it in
+//! history), hides the text from the notification preview, and names the kind
+//! of secret in the notification. Nothing leaves the machine for this check.
+
+/// Token prefixes of well-known credential formats: (prefix, minimum total length, name).
+const PREFIXES: &[(&str, usize, &str)] = &[
+    ("sk-ant-", 40, "Anthropic API key"),
+    ("sk-proj-", 40, "OpenAI API key"),
+    ("sk-", 32, "API secret key"),
+    ("ghp_", 40, "GitHub token"),
+    ("gho_", 40, "GitHub token"),
+    ("ghu_", 40, "GitHub token"),
+    ("ghs_", 40, "GitHub token"),
+    ("ghr_", 40, "GitHub token"),
+    ("github_pat_", 60, "GitHub token"),
+    ("glpat-", 26, "GitLab token"),
+    ("xoxb-", 24, "Slack token"),
+    ("xoxp-", 24, "Slack token"),
+    ("xoxa-", 24, "Slack token"),
+    ("xoxs-", 24, "Slack token"),
+    ("AKIA", 20, "AWS access key"),
+    ("ASIA", 20, "AWS access key"),
+    ("AIza", 39, "Google API key"),
+    ("sk_live_", 24, "Stripe secret key"),
+    ("rk_live_", 24, "Stripe secret key"),
+    ("npm_", 40, "npm token"),
+    ("hf_", 34, "Hugging Face token"),
+    ("pypi-", 50, "PyPI token"),
+];
+
+/// Words that, followed by `=` or `:` and a long value, name a secret assignment.
+const KEY_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "access_key",
+    "private_key",
+    "client_secret",
+];
+
+fn token_chars(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+' | '=')
+}
+
+fn is_jwt(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('.').collect();
+    parts.len() == 3
+        && parts[0].starts_with("eyJ")
+        && parts[1].starts_with("eyJ")
+        && parts.iter().all(|p| p.len() >= 8)
+}
+
+fn prefixed_secret(token: &str) -> Option<&'static str> {
+    let token = token.trim_end_matches(['.', ',', ';', ')']);
+    for (prefix, min_len, name) in PREFIXES {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            let body_ok = rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            let has_digit = rest.chars().any(|c| c.is_ascii_digit());
+            if token.len() >= *min_len && body_ok && has_digit {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn assigned_secret(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    KEY_WORDS.iter().any(|key| {
+        lower.match_indices(key).any(|(at, _)| {
+            let after = lower[at + key.len()..].trim_start_matches(['"', '\'', ' ']);
+            let Some(value) = after.strip_prefix(['=', ':']) else {
+                return false;
+            };
+            let value = value.trim_start().trim_start_matches(['"', '\'']);
+            let token: String = value.chars().take_while(|c| token_chars(*c)).collect();
+            token.len() >= 12 && token.chars().any(|c| c.is_ascii_digit())
+        })
+    })
+}
+
+/// Name the first likely credential in `text`, if any.
+pub fn detect(text: &str) -> Option<&'static str> {
+    if text.contains("PRIVATE KEY-----") {
+        return Some("private key");
+    }
+    // Credential formats use [A-Za-z0-9_.-] only, so `=`, `:`, quotes and slashes split them
+    // from what surrounds them (`GITHUB_TOKEN=ghp_...`, `"sk-..."`).
+    let is_key_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    for token in text
+        .split(|c: char| !is_key_char(c))
+        .filter(|t| t.len() >= 20)
+    {
+        if let Some(name) = prefixed_secret(token) {
+            return Some(name);
+        }
+        if is_jwt(token) {
+            return Some("JWT");
+        }
+    }
+    text.lines()
+        .any(assigned_secret)
+        .then_some("credential assignment")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_well_known_token_formats() {
+        let cases = [
+            ("export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "GitHub token"),
+            ("key: AKIAIOSFODNN7EXAMPL3", "AWS access key"),
+            ("ANTHROPIC_API_KEY=sk-ant-api03-Zx9yW8vU7tS6rQ5pO4nM3lK2jI1hG0fE", "Anthropic API key"),
+            ("-----BEGIN OPENSSH PRIVATE KEY-----", "private key"),
+            ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "JWT"),
+            ("slack xoxb-1234567890-abcdefghij", "Slack token"),
+        ];
+        for (text, name) in cases {
+            assert_eq!(detect(text), Some(name), "{text}");
+        }
+    }
+
+    #[test]
+    fn finds_assignments_with_long_values() {
+        assert_eq!(
+            detect("DB_PASSWORD = \"hunter2hunter2x9\""),
+            Some("credential assignment")
+        );
+        assert_eq!(
+            detect("client_secret: 9f8e7d6c5b4a3f2e1d0c"),
+            Some("credential assignment")
+        );
+    }
+
+    #[test]
+    fn ignores_ordinary_code_and_prose() {
+        for text in [
+            "let token = lexer.next_token();",
+            "password: <redacted>",
+            "Set the API key in settings, then restart.",
+            "fn main() { println!(\"sk-\"); }",
+            "The task-runner-skeleton-template is ready",
+            "ghp_short",
+            "AKIA is the prefix for AWS keys",
+        ] {
+            assert_eq!(detect(text), None, "{text}");
+        }
+    }
+}

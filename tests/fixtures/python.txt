@@ -1,0 +1,13 @@
+def parse_config(path: str) -> dict:
+    """Load the config file and merge defaults."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    result = {}
+    for key, value in data.items():
+        if isinstance(value, dict):
+            result[key] = {**DEFAULTS.get(key, {}), **value}
+        elif value is None:
+            continue
+        else:
+            result[key] = value
+    return result

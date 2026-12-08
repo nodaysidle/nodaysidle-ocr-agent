@@ -1,8 +1,22 @@
+use crate::layout::Layout;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentKind {
-    Code(String), // Language hint
+    Code(String), // Language hint ("" = unknown language)
     Diagnostic,   // Error/stack trace
     Prose,        // Natural language
+}
+
+impl ContentKind {
+    /// Short label for notifications.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Code(lang) if lang.is_empty() || lang == "text" => "code".to_string(),
+            Self::Code(lang) => format!("{lang} code"),
+            Self::Diagnostic => "error output".to_string(),
+            Self::Prose => "text".to_string(),
+        }
+    }
 }
 
 pub struct CodeFormatter;
@@ -19,36 +33,121 @@ impl CodeFormatter {
         Self::format_cleaned(&cleaned, kind)
     }
 
+    /// Format recognised text: code keeps the rebuilt indentation, prose gets plain lines.
+    /// `kind` overrides detection (from `--raw` or the Liquid classifier).
+    pub fn format_layout(layout: &Layout, kind: Option<ContentKind>) -> (String, ContentKind) {
+        let kind = kind.unwrap_or_else(|| Self::detect_kind(&layout.text));
+        let source = match kind {
+            ContentKind::Prose => &layout.plain,
+            _ => &layout.text,
+        };
+        Self::format_with_kind(source, kind)
+    }
+
     fn format_cleaned(cleaned: &str, kind: ContentKind) -> (String, ContentKind) {
         match &kind {
             ContentKind::Code(lang) => {
-                let formatted = format!(
-                    "```{}
-{}
-```",
-                    lang, cleaned
-                );
-                (formatted, kind)
+                let code = Self::fix_code_glyphs(cleaned);
+                (Self::fence(&code, lang), kind)
             }
-            ContentKind::Diagnostic => {
-                let formatted = format!(
-                    "```text
-{}
-```",
-                    cleaned
-                );
-                (formatted, kind)
-            }
+            ContentKind::Diagnostic => (
+                Self::fence(&Self::fix_diagnostic_glyphs(cleaned), "text"),
+                kind,
+            ),
             ContentKind::Prose => (cleaned.to_string(), kind),
         }
     }
 
+    /// Wrap in a Markdown fence longer than any backtick run inside the text.
+    fn fence(body: &str, lang: &str) -> String {
+        let mut longest = 0;
+        let mut run = 0;
+        for c in body.chars() {
+            run = if c == '`' { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        let ticks = "`".repeat(longest.max(2) + 1);
+        format!("{ticks}{lang}\n{body}\n{ticks}")
+    }
+
+    /// Undo substitutions OCR makes in code: curly quotes, dashes that were `->`
+    /// (spaced) or `--` (option prefix), and lone closing braces read as `¥`.
+    fn fix_code_glyphs(code: &str) -> String {
+        code.lines()
+            .map(|line| {
+                let trimmed = line.trim();
+                if matches!(trimmed, "¥" | "}¥" | "¥}") {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    return format!("{indent}}}");
+                }
+                Self::fix_line_glyphs(line)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn fix_line_glyphs(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '“' | '”' | '„' => out.push('"'),
+                '‘' | '’' => out.push('\''),
+                '—' | '–' => {
+                    let prev = i.checked_sub(1).map(|j| chars[j]);
+                    let next = chars.get(i + 1).copied();
+                    let spaced = prev.is_none_or(char::is_whitespace)
+                        && next.is_none_or(char::is_whitespace);
+                    if spaced {
+                        out.push_str("->");
+                        // The layout reserved one column for the dash; `->` takes two.
+                        if next == Some(' ') && chars.get(i + 2) == Some(&' ') {
+                            i += 1;
+                        }
+                    } else if next.is_some_and(char::is_alphanumeric) {
+                        out.push_str("--");
+                    } else {
+                        out.push('-');
+                    }
+                }
+                _ => out.push(c),
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// rustc's `  --> src/main.rs:14:21` pointer often comes back as `  —   src/...`.
+    fn fix_diagnostic_glyphs(text: &str) -> String {
+        text.lines()
+            .map(|line| {
+                let body = line.trim_start();
+                let indent = &line[..line.len() - body.len()];
+                let dashes: String = body
+                    .chars()
+                    .take_while(|c| matches!(c, '—' | '–' | '-' | '>'))
+                    .collect();
+                let rest = body[dashes.len()..].trim_start();
+                let is_location = rest
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|p| p.matches(':').count() >= 2 && p.contains('.'));
+                let damaged = dashes.contains(['—', '–']) || dashes == "->" || dashes == "--";
+                if damaged && is_location {
+                    format!("{indent}--> {rest}")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn clean_whitespace(text: &str) -> String {
-        let lines: Vec<&str> = text.lines().map(|l| l.trim_end()).collect();
-        lines.join(
-            "
-",
-        )
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        lines.join("\n").trim_matches('\n').to_string()
     }
 
     fn has_line_prefix(lines: &[&str], prefixes: &[&str]) -> bool {
@@ -58,14 +157,72 @@ impl CodeFormatter {
         })
     }
 
+    fn is_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    }
+
+    fn is_yaml_line(line: &str) -> bool {
+        let t = line.trim_start();
+        if t.starts_with("- ") || t.starts_with('#') {
+            return true;
+        }
+        match t.split_once(':') {
+            Some((key, rest)) => Self::is_ident(key) && (rest.is_empty() || rest.starts_with(' ')),
+            None => false,
+        }
+    }
+
+    fn is_toml_table(line: &str) -> bool {
+        let t = line.trim();
+        t.len() > 2
+            && t.starts_with('[')
+            && t.ends_with(']')
+            && Self::is_ident(t.trim_matches(['[', ']']))
+    }
+
+    fn is_toml_assignment(line: &str) -> bool {
+        line.split_once(" = ")
+            .is_some_and(|(key, _)| Self::is_ident(key.trim()))
+    }
+
+    fn looks_like_sql(lines: &[&str]) -> bool {
+        let first = lines
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let joined = lines.join(" ");
+        let upper_stmt = [
+            "SELECT ",
+            "INSERT INTO ",
+            "UPDATE ",
+            "DELETE FROM ",
+            "CREATE TABLE ",
+            "WITH ",
+            "ALTER TABLE ",
+        ]
+        .iter()
+        .any(|kw| first.starts_with(kw));
+        let upper_clause = [
+            " FROM ", " VALUES", " SET ", " WHERE ", " AS (", " (", " ADD ",
+        ]
+        .iter()
+        .any(|kw| joined.contains(kw));
+        let lower = first.starts_with("select * from ") || first.starts_with("select count(");
+        (upper_stmt && upper_clause) || lower
+    }
+
     pub fn detect_kind(text: &str) -> ContentKind {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return ContentKind::Prose;
         }
         let lines: Vec<&str> = trimmed.lines().collect();
+        let code = |lang: &str| ContentKind::Code(lang.to_string());
 
-        // 1. Check for compiler diagnostics or stack traces (anchored)
+        // 1. Compiler diagnostics and stack traces (anchored markers)
         if lines.iter().any(|l| {
             let t = l.trim_start();
             t.contains("error[E")
@@ -78,19 +235,46 @@ impl CodeFormatter {
                 || t.contains("SIGSEGV")
                 || t.contains("undefined reference to `")
                 || t.contains("Undefined reference to `")
+                || (t.starts_with("goroutine ") && t.ends_with(':'))
+                || (t.starts_with("at ") && t.contains(".java:"))
         }) {
             return ContentKind::Diagnostic;
         }
 
-        // 2. Check for JSON
+        // 2. JSON
         if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
             || (trimmed.starts_with('[') && trimmed.ends_with(']')))
             && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
         {
-            return ContentKind::Code("json".to_string());
+            return code("json");
         }
 
-        // 3. Check for TypeScript / JavaScript before Python (handles `import { ... } from '...'`)
+        // 3. C / C++ (before TypeScript: `#include` and `template` lines are unambiguous)
+        if Self::has_line_prefix(
+            &lines,
+            &[
+                "#include <",
+                "#include \"",
+                "int main(",
+                "template <",
+                "template<",
+            ],
+        ) {
+            return code("cpp");
+        }
+
+        // 4. Go (before TypeScript/Rust: `func` and `package` lines)
+        let go_package = lines.iter().any(|l| {
+            l.trim()
+                .strip_prefix("package ")
+                .is_some_and(|name| Self::is_ident(name) && !name.contains('.'))
+        });
+        let go_func = Self::has_line_prefix(&lines, &["func "]) && trimmed.contains('{');
+        if go_package || go_func || (trimmed.contains(":= ") && trimmed.contains("err != nil")) {
+            return code("go");
+        }
+
+        // 5. TypeScript / JavaScript before Python (handles `import { ... } from '...'`)
         let has_js_import =
             Self::has_line_prefix(&lines, &["import {", "import * as ", "import type "])
                 && trimmed.contains(" from ");
@@ -104,10 +288,10 @@ impl CodeFormatter {
             || trimmed.contains("console.log(")
             || (trimmed.contains("=>") && (trimmed.contains('(') || trimmed.contains('{')))
         {
-            return ContentKind::Code("typescript".to_string());
+            return code("typescript");
         }
 
-        // 4. Check for Python before Rust (handles Python 3.10+ `match`/`case` inside `def`)
+        // 6. Python before Rust (handles Python 3.10+ `match`/`case` inside `def`)
         let has_py_def = Self::has_line_prefix(&lines, &["def ", "async def ", "class "])
             && trimmed.contains('(')
             && trimmed.contains(':');
@@ -116,10 +300,10 @@ impl CodeFormatter {
             || (Self::has_line_prefix(&lines, &["from "]) && trimmed.contains(" import "));
         let has_py_ctrl = Self::has_line_prefix(&lines, &["elif "]) && trimmed.contains(':');
         if has_py_def || has_py_import || has_py_ctrl || trimmed.contains("__init__") {
-            return ContentKind::Code("python".to_string());
+            return code("python");
         }
 
-        // 5. Check for Rust indicators
+        // 7. Rust
         let has_rust_decl = Self::has_line_prefix(
             &lines,
             &[
@@ -133,6 +317,9 @@ impl CodeFormatter {
                 "enum ",
                 "pub enum ",
                 "let mut ",
+                "use ",
+                "mod ",
+                "pub mod ",
             ],
         );
         let has_rust_sym = trimmed.contains("->")
@@ -143,19 +330,64 @@ impl CodeFormatter {
         if (has_rust_decl && (has_rust_sym || (trimmed.contains('{') && trimmed.contains('}'))))
             || trimmed.contains("println!(")
         {
-            return ContentKind::Code("rust".to_string());
+            return code("rust");
         }
 
-        // 6. Check for Shell commands (anchored)
+        // 8. SQL
+        if Self::looks_like_sql(&lines) {
+            return code("sql");
+        }
+
+        // 9. Shell commands (anchored)
         let has_shell_prompt = Self::has_line_prefix(&lines, &["$ ", "#!/"]);
-        let has_shell_cmd =
-            Self::has_line_prefix(&lines, &["sudo ", "cargo ", "pacman ", "npm ", "git "])
-                && (lines.len() >= 2
-                    || trimmed.contains(" && ")
-                    || trimmed.contains(" | ")
-                    || trimmed.contains("--"));
+        let has_shell_cmd = Self::has_line_prefix(
+            &lines,
+            &[
+                "sudo ",
+                "cargo ",
+                "pacman ",
+                "npm ",
+                "git ",
+                "yay ",
+                "docker ",
+                "curl ",
+                "systemctl ",
+            ],
+        ) && (lines.len() >= 2
+            || trimmed.contains(" && ")
+            || trimmed.contains(" | ")
+            || trimmed.contains("--"));
         if has_shell_prompt || has_shell_cmd {
-            return ContentKind::Code("bash".to_string());
+            return code("bash");
+        }
+
+        // 10. TOML and YAML (structured config: need several lines that all fit)
+        let content: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if content.len() >= 2 {
+            let tables = content.iter().filter(|l| Self::is_toml_table(l)).count();
+            let assigns = content
+                .iter()
+                .filter(|l| Self::is_toml_assignment(l))
+                .count();
+            if tables >= 1 && assigns >= 1 && tables + assigns == content.len() {
+                return code("toml");
+            }
+            let yaml = content.iter().filter(|l| Self::is_yaml_line(l)).count();
+            let keys = content
+                .iter()
+                .filter(|l| {
+                    l.trim_start()
+                        .split_once(':')
+                        .is_some_and(|(k, _)| Self::is_ident(k))
+                })
+                .count();
+            if keys >= 2 && yaml * 10 >= content.len() * 9 {
+                return code("yaml");
+            }
         }
 
         // Fallback: structural code density
@@ -164,9 +396,72 @@ impl CodeFormatter {
             .filter(|&c| c == '{' || c == '}' || c == ';')
             .count();
         if structural_chars >= 2 && lines.len() >= 2 {
-            return ContentKind::Code("text".to_string());
+            return code("text");
         }
 
         ContentKind::Prose
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_glyph_fixes() {
+        assert_eq!(
+            CodeFormatter::fix_code_glyphs("fn f(x: u8) — u32 { “a” ‘b’ }"),
+            "fn f(x: u8) -> u32 { \"a\" 'b' }"
+        );
+        assert_eq!(
+            CodeFormatter::fix_code_glyphs("cargo test —offline"),
+            "cargo test --offline"
+        );
+        assert_eq!(
+            CodeFormatter::fix_code_glyphs("fn f() —  u32 {"),
+            "fn f() -> u32 {"
+        );
+        assert_eq!(
+            CodeFormatter::fix_code_glyphs("    if x {\n    ¥\n¥"),
+            "    if x {\n    }\n}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_pointer_arrow_restored() {
+        assert_eq!(
+            CodeFormatter::fix_diagnostic_glyphs("error[E0308]: x\n  —   src/main.rs:14:21\n   |"),
+            "error[E0308]: x\n  --> src/main.rs:14:21\n   |"
+        );
+        assert_eq!(
+            CodeFormatter::fix_diagnostic_glyphs("  --> src/a.rs:1:2"),
+            "  --> src/a.rs:1:2"
+        );
+        assert_eq!(
+            CodeFormatter::fix_diagnostic_glyphs("  ->  src/a.rs:1:2"),
+            "  --> src/a.rs:1:2"
+        );
+        // A Markdown bullet is not a damaged arrow.
+        assert_eq!(
+            CodeFormatter::fix_diagnostic_glyphs("- notes.md:1:2"),
+            "- notes.md:1:2"
+        );
+    }
+
+    #[test]
+    fn fence_outgrows_inner_backticks() {
+        assert_eq!(
+            CodeFormatter::fence("a ``` b", "md"),
+            "````md\na ``` b\n````"
+        );
+        assert_eq!(CodeFormatter::fence("x", "rust"), "```rust\nx\n```");
+    }
+
+    #[test]
+    fn labels_for_notifications() {
+        assert_eq!(ContentKind::Code("rust".into()).label(), "rust code");
+        assert_eq!(ContentKind::Code(String::new()).label(), "code");
+        assert_eq!(ContentKind::Diagnostic.label(), "error output");
+        assert_eq!(ContentKind::Prose.label(), "text");
     }
 }

@@ -1,0 +1,7 @@
+error[E0308]: mismatched types
+  --> src/main.rs:14:21
+   |
+14 |     let count: u32 = items.len();
+   |                ---   ^^^^^^^^^^^ expected `u32`, found `usize`
+   |                |
+   |                expected due to this

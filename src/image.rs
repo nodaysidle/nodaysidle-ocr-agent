@@ -1,0 +1,361 @@
+//! In-memory image preparation for tesseract, with no image crates.
+//!
+//! grim streams a binary PPM (no PNG encode/decode). Here it becomes an 8-bit
+//! grayscale PGM with dark text on a light background (dark themes are
+//! inverted once here, so tesseract can skip its per-line inverted retry), and
+//! is upscaled 2x only when the text is small enough for that to help.
+//! Measured in `bench/ocr_bench.py`: this halves tesseract time against
+//! v0.2's PNG@2x path with the same character error rate.
+
+/// Lines of ink shorter than this (px) are small text that gains accuracy from a 2x upscale.
+/// Calibrated with bench/ocr_bench.py: JetBrains Mono at 14 px loses accuracy at 1x, 16 px does not.
+pub const SMALL_TEXT_PX: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gray {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// Bytes to hand to tesseract.
+    pub data: Vec<u8>,
+    /// 1 or 2: how much the image was upscaled.
+    pub scale: u32,
+    /// The image was decoded and rewritten as dark-on-light grayscale.
+    pub normalized: bool,
+    /// The source had light text on a dark background and was inverted.
+    pub inverted: bool,
+    /// False when the region is a flat colour: nothing to recognise.
+    pub has_ink: bool,
+    /// Median height of text lines in source pixels, if any were found.
+    pub line_px: Option<usize>,
+}
+
+fn next_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    loop {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos < bytes.len() && bytes[*pos] == b'#' {
+            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                *pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let start = *pos;
+    while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+    (start < *pos).then(|| &bytes[start..*pos])
+}
+
+fn parse_usize(token: Option<&[u8]>) -> Option<usize> {
+    std::str::from_utf8(token?).ok()?.parse().ok()
+}
+
+/// Parse a binary PPM (P6) or PGM (P5) with maxval 255 into grayscale.
+/// Returns `None` for anything else (PNG, JPEG...), which is then passed to tesseract untouched.
+pub fn parse_pnm(bytes: &[u8]) -> Option<Gray> {
+    let mut pos = 0;
+    let magic = next_token(bytes, &mut pos)?;
+    let channels = match magic {
+        b"P6" => 3,
+        b"P5" => 1,
+        _ => return None,
+    };
+    let width = parse_usize(next_token(bytes, &mut pos))?;
+    let height = parse_usize(next_token(bytes, &mut pos))?;
+    let maxval = parse_usize(next_token(bytes, &mut pos))?;
+    if maxval != 255 || width == 0 || height == 0 {
+        return None;
+    }
+    pos += 1; // single whitespace byte after maxval
+    let len = width.checked_mul(height)?.checked_mul(channels)?;
+    let raster = bytes.get(pos..pos.checked_add(len)?)?;
+    let pixels = if channels == 1 {
+        raster.to_vec()
+    } else {
+        raster
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000) as u8)
+            .collect()
+    };
+    Some(Gray {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn histogram(pixels: &[u8]) -> [u64; 256] {
+    let mut hist = [0u64; 256];
+    for &p in pixels {
+        hist[p as usize] += 1;
+    }
+    hist
+}
+
+fn median(hist: &[u64; 256], total: u64) -> u8 {
+    let mut seen = 0;
+    for (value, &count) in hist.iter().enumerate() {
+        seen += count;
+        if seen * 2 >= total {
+            return value as u8;
+        }
+    }
+    255
+}
+
+/// Otsu's threshold: the gray level that best separates ink from background.
+fn otsu(hist: &[u64; 256], total: u64) -> u8 {
+    let sum_all: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| i as f64 * c as f64)
+        .sum();
+    let (mut sum_b, mut w_b) = (0f64, 0f64);
+    let (mut best, mut best_var) = (0u8, -1f64);
+    for (t, &count) in hist.iter().enumerate() {
+        w_b += count as f64;
+        if w_b == 0.0 {
+            continue;
+        }
+        let w_f = total as f64 - w_b;
+        if w_f == 0.0 {
+            break;
+        }
+        sum_b += t as f64 * count as f64;
+        let m_b = sum_b / w_b;
+        let m_f = (sum_all - sum_b) / w_f;
+        let var = w_b * w_f * (m_b - m_f) * (m_b - m_f);
+        if var > best_var {
+            best_var = var;
+            best = t as u8;
+        }
+    }
+    best
+}
+
+/// Median height of horizontal ink bands (text lines), ignoring 1-2 px rules.
+/// Expects dark ink on a light background.
+pub fn text_line_height(img: &Gray, threshold: u8) -> Option<usize> {
+    let mut runs = Vec::new();
+    let mut run = 0usize;
+    for row in img.pixels.chunks_exact(img.width) {
+        let ink = row.iter().filter(|&&p| p <= threshold).count();
+        // A row that is nearly all "ink" is a rule or a selection bar, not glyphs.
+        if ink > 0 && ink < img.width * 9 / 10 {
+            run += 1;
+        } else {
+            if run >= 3 {
+                runs.push(run);
+            }
+            run = 0;
+        }
+    }
+    if run >= 3 {
+        runs.push(run);
+    }
+    if runs.is_empty() {
+        return None;
+    }
+    runs.sort_unstable();
+    Some(runs[runs.len() / 2])
+}
+
+/// Bilinear 2x upscale (matches what `grim -s 2` produced on scale-1 outputs).
+pub fn upscale2(img: &Gray) -> Gray {
+    let (w, h) = (img.width, img.height);
+    let (ow, oh) = (w * 2, h * 2);
+    let mut out = vec![0u8; ow * oh];
+    let px = |x: usize, y: usize| img.pixels[y * w + x] as u32;
+    for oy in 0..oh {
+        // Source coordinate (oy + 0.5) / 2 - 0.5 in quarter-pixel units is 2*oy - 1, clamped at 0.
+        let sy4 = (oy * 2 + 1).saturating_sub(2) as u32;
+        let y0 = (sy4 / 4) as usize;
+        let fy = sy4 % 4;
+        let y1 = (y0 + 1).min(h - 1);
+        for ox in 0..ow {
+            let sx4 = (ox * 2 + 1).saturating_sub(2) as u32;
+            let x0 = (sx4 / 4) as usize;
+            let fx = sx4 % 4;
+            let x1 = (x0 + 1).min(w - 1);
+            let top = px(x0, y0) * (4 - fx) + px(x1, y0) * fx;
+            let bottom = px(x0, y1) * (4 - fx) + px(x1, y1) * fx;
+            out[oy * ow + ox] = ((top * (4 - fy) + bottom * fy + 8) / 16) as u8;
+        }
+    }
+    Gray {
+        width: ow,
+        height: oh,
+        pixels: out,
+    }
+}
+
+pub fn encode_pgm(img: &Gray) -> Vec<u8> {
+    let mut out = format!("P5\n{} {}\n255\n", img.width, img.height).into_bytes();
+    out.extend_from_slice(&img.pixels);
+    out
+}
+
+/// Prepare captured bytes for OCR. Non-PNM input passes through unchanged.
+pub fn prepare(bytes: &[u8]) -> Prepared {
+    let Some(mut img) = parse_pnm(bytes) else {
+        return Prepared {
+            data: bytes.to_vec(),
+            scale: 1,
+            normalized: false,
+            inverted: false,
+            has_ink: true,
+            line_px: None,
+        };
+    };
+
+    let total = img.pixels.len() as u64;
+    let hist = histogram(&img.pixels);
+    let (lo, hi) = (
+        hist.iter().position(|&c| c > 0).unwrap_or(0),
+        hist.iter().rposition(|&c| c > 0).unwrap_or(0),
+    );
+    if hi - lo < 24 {
+        return Prepared {
+            data: Vec::new(),
+            scale: 1,
+            normalized: false,
+            inverted: false,
+            has_ink: false,
+            line_px: None,
+        };
+    }
+
+    let inverted = median(&hist, total) < 128;
+    let mut threshold = otsu(&hist, total);
+    if inverted {
+        for p in img.pixels.iter_mut() {
+            *p = 255 - *p;
+        }
+        threshold = 255 - threshold;
+        // Ink is now dark: everything at or below the mirrored threshold.
+        threshold = threshold.saturating_sub(1);
+    }
+
+    let line_px = text_line_height(&img, threshold);
+    let scale = match line_px {
+        Some(h) if h < SMALL_TEXT_PX => 2,
+        _ => 1,
+    };
+    if scale == 2 {
+        img = upscale2(&img);
+    }
+
+    Prepared {
+        data: encode_pgm(&img),
+        scale,
+        normalized: true,
+        inverted,
+        has_ink: true,
+        line_px,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ppm(width: usize, height: usize, rgb: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+        let mut out = format!("P6\n# grim\n{width} {height}\n255\n").into_bytes();
+        for y in 0..height {
+            for x in 0..width {
+                out.extend_from_slice(&rgb(x, y));
+            }
+        }
+        out
+    }
+
+    /// Light-on-dark "text": two bands of `band` px tall stripes.
+    fn dark_theme_lines(band: usize) -> Vec<u8> {
+        ppm(60, band * 5, |x, y| {
+            let in_band = (band..band * 2).contains(&y) || (band * 3..band * 4).contains(&y);
+            if in_band && x % 3 == 0 {
+                [214, 218, 232]
+            } else {
+                [17, 17, 27]
+            }
+        })
+    }
+
+    #[test]
+    fn parses_ppm_with_comment_to_luma() {
+        let img = parse_pnm(&ppm(
+            2,
+            1,
+            |x, _| if x == 0 { [255, 0, 0] } else { [0, 0, 255] },
+        ))
+        .unwrap();
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.pixels, vec![76, 29]);
+    }
+
+    #[test]
+    fn rejects_non_pnm_and_truncated() {
+        assert!(parse_pnm(b"\x89PNG\r\n\x1a\n").is_none());
+        assert!(parse_pnm(b"P6\n10 10\n255\nshort").is_none());
+        assert!(parse_pnm(b"P6\n0 10\n255\n").is_none());
+        assert!(parse_pnm(b"P6\n99999999999 99999999999\n255\n").is_none());
+    }
+
+    #[test]
+    fn non_pnm_passes_through() {
+        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        let prepared = prepare(&png);
+        assert_eq!(prepared.data, png);
+        assert!(prepared.has_ink);
+        assert!(!prepared.normalized);
+    }
+
+    #[test]
+    fn flat_region_has_no_ink() {
+        let prepared = prepare(&ppm(40, 40, |_, _| [30, 30, 40]));
+        assert!(!prepared.has_ink);
+    }
+
+    #[test]
+    fn dark_theme_is_inverted_and_small_text_upscaled() {
+        let prepared = prepare(&dark_theme_lines(10));
+        assert!(prepared.inverted);
+        assert_eq!(prepared.line_px, Some(10));
+        assert_eq!(prepared.scale, 2);
+        let out = parse_pnm(&prepared.data).unwrap();
+        assert_eq!((out.width, out.height), (120, 100));
+        // Background became light.
+        assert!(out.pixels[0] > 200);
+    }
+
+    #[test]
+    fn large_text_keeps_native_size() {
+        let prepared = prepare(&dark_theme_lines(24));
+        assert_eq!(prepared.line_px, Some(24));
+        assert_eq!(prepared.scale, 1);
+    }
+
+    #[test]
+    fn upscale_preserves_flat_and_interpolates_edges() {
+        let img = Gray {
+            width: 2,
+            height: 1,
+            pixels: vec![0, 200],
+        };
+        let up = upscale2(&img);
+        assert_eq!((up.width, up.height), (4, 2));
+        assert_eq!(up.pixels[0], 0);
+        assert_eq!(up.pixels[3], 200);
+        assert!(up.pixels[1] > 0 && up.pixels[1] < up.pixels[2]);
+    }
+}

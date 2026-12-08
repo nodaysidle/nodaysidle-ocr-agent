@@ -1,0 +1,5 @@
+The capture pipeline keeps every frame in memory. When the user
+selects a region, the compositor hands the pixels to the recogniser,
+which returns plain text in a fraction of a second. Nothing is written
+to disk, and the result lands on the clipboard ready to paste into an
+agent prompt, an issue tracker or a chat window.

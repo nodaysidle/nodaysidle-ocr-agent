@@ -1,6 +1,13 @@
 pub mod capture;
-pub mod dispatch;
+pub mod clipboard;
 pub mod error;
 pub mod formatter;
+pub mod image;
+pub mod layout;
 pub mod liquid;
+pub mod notify;
 pub mod ocr;
+pub mod paste;
+pub mod proc;
+pub mod qr;
+pub mod secrets;
