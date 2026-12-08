@@ -1,9 +1,9 @@
 [package]
 name = "nodaysidle-ocr-agent"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["nodaysidle <team@nodaysidle.org>"]
-description = "Fast Wayland Screen-Region OCR and Code Context Injector for AI coding agents and Herdr"
+description = "Fast, layout-preserving Wayland screen-region OCR to clipboard, with code fences, secret handling and paste-back"
 license = "MIT"
 
 [dependencies]

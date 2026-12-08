@@ -1,186 +1,129 @@
 # nodaysidle-ocr-agent
 
-Fast Wayland screen-region OCR and markdown code context injector for AI coding agents (Claude Code, Antigravity / AGY, Codex, Hermes, Pi) and terminal multiplexers (Herdr, Tmux).
+Select any region of the screen and get its text on the clipboard. Code keeps its indentation and arrives fenced, compiler errors arrive as diagnostics, and secrets stay out of clipboard history. It is built for Wayland and Hyprland (Omarchy) and for pasting into AI coding agents.
 
----
+Press the key, drag a box over a video, a VM console, a screenshot in a chat, or a tooltip you can't select, and paste:
 
-## Overview
-
-When developing alongside autonomous AI coding agents, developers frequently encounter code snippets, compiler errors, API documentation, or diagrams trapped in non-selectable interfaces:
-- Video tutorials and conference recordings
-- Web browser canvas elements and documentation graphics
-- Virtual machine consoles and VNC/RDP sessions
-- IDE popups, tooltip overlays, and debugger inspector windows
-
-Sending full-screen image captures to an LLM wastes thousands of vision tokens, introduces image compression artifacts, and clutters the conversation context. Conversely, manually transcribing code is slow and error-prone.
-
-`nodaysidle-ocr-agent` solves this with a lightweight Wayland pipeline:
-1. Press `SUPER + SHIFT + O` on any workspace.
-2. Drag a crosshair box across any screen region.
-3. The pixels are captured in RAM and processed locally via OCR (~250 ms for typical code regions).
-4. Code structures and compiler diagnostics are automatically detected, normalized, and wrapped in clean Markdown code fences (` ```rust `, ` ```python `, ` ```bash `).
-5. The formatted text is placed directly onto your Wayland clipboard (`wl-copy`), ready to paste anywhere with `Ctrl+V`.
-
----
-
-## Architecture Flow
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as Developer on Wayland
-    participant Compositor as Hyprland
-    participant Core as nodaysidle-ocr-agent
-    participant Engine as Local Tesseract OCR
-    participant Formatter as Code Reconstruction Engine
-    participant Output as Clipboard / Herdr Agent
-
-    User->>Compositor: Press SUPER + SHIFT + O
-    Compositor->>Core: Launch nodaysidle-ocr-agent
-    Core->>Compositor: hyprpicker -r -z (Freeze overlay)
-    Core->>Compositor: slurp (Interactive region select)
-    Compositor-->>Core: Region geometry (X, Y, W, H)
-    Core->>Compositor: grim -g geometry - (In-memory PNG pipe)
-    Compositor-->>Core: Raw PNG bytes (RAM buffer)
-    Core->>Engine: Pipe image bytes via stdin
-    Engine-->>Core: Extracted UTF-8 raw text
-    Core->>Formatter: Analyze syntax & whitespace
-    Formatter-->>Core: Formatted Markdown code fence
-    Core->>Output: wl-copy (Wayland clipboard)
-    opt When --inject is set
-        Core->>Output: herdr pane send-text / tmux paste
-    end
-    Core-->>User: Desktop notification (Word count summary)
+````text
+```python
+def parse_config(path: str) -> dict:
+    """Load the config file and merge defaults."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
 ```
+````
 
----
+## Why this one
 
-## Key Features
+| | nodaysidle-ocr-agent | `omarchy-capture-text` |
+|---|---|---|
+| OCR time after you release the mouse | **461 ms** | 871 ms |
+| Character error rate | **3.4 %** | 4.2 % |
+| Code lines with correct indentation | **100 %** | 38 % |
+| Code fences + language (Rust, Python, TS, Go, C/C++, shell, SQL, JSON, YAML, TOML) | yes | no |
+| Compiler/traceback detection, `-->` pointers repaired | yes | no |
+| OCR glyph fixes in code (`—` → `->`/`--`, curly quotes, lone `}`) | yes | no |
+| Secrets (API keys, tokens, private keys, JWTs) kept out of clipboard history and previews | yes | no |
+| QR codes decoded | yes | no |
+| Paste back into the window you started from | `--paste` | no |
+| Click a window instead of dragging | yes | no |
+| Errors reported in a notification | yes | silent exit |
 
-- **Zero Disk I/O:** The entire capture-to-OCR pipeline executes entirely in system RAM via piped standard streams (`hyprpicker` freeze overlay $\rightarrow$ `slurp` crosshairs $\rightarrow$ `grim` pixel stream $\rightarrow$ `tesseract` memory buffers). No temporary files touch the disk.
-- **Smart Syntax Reconstruction:**
-  - **Language Detection:** Recognizes syntax patterns for Rust, Python, TypeScript/JavaScript, Bash/Shell, JSON, and TOML.
-  - **Compiler Diagnostic Detection:** Identifies Rust `error[E...]` diagnostics, Python tracebacks, and panic dumps, wrapping them in formatted diagnostic blocks.
-  - **Whitespace Normalization:** Cleans up OCR artifacts and trims trailing line noise.
-- **Clipboard-First Safety:** Puts clean Markdown directly into `wl-copy`. It will never auto-paste into your active terminal unless explicitly requested.
-- **Optional Direct Agent Dispatch (`--inject`):** Can probe running terminal multiplexers ([Herdr](https://github.com/nodaysidle/herdr) or [Tmux](https://github.com/tmux/tmux)) and dispatch context into the active agent pane without shifting desktop workspaces or losing focus.
+These numbers come from `bench/ocr_bench.py`. It renders code (Python, Rust), prose and a rustc diagnostic in JetBrains Mono 19 px in a dark and a light theme, then OCRs each one three times. Our number is the whole process: spawn, preprocessing, OCR and formatting. The `omarchy-capture-text` number is the tesseract call alone. Results hold at 12, 14 and 16 px too: 3.2–3.8 % CER and 100 % indentation.
 
----
+Where the speed and accuracy come from:
 
-## Installation
+- **Pixels stay in RAM** as raw PPM from `grim`. Nothing is written to disk.
+- **The image is prepared in Rust before tesseract sees it:**
+  - It is converted to grayscale, and dark themes are inverted to dark-on-light, which lets tesseract skip its second, inverted pass.
+  - It is upscaled 2x only when text lines are under 16 px.
+  - Tesseract runs single-threaded, because its OpenMP threads cost more than they save on small regions.
+- **The layout is rebuilt** from tesseract's word boxes: indentation, column alignment and blank lines, measured in character widths.
 
-### Prerequisites (Arch Linux / Omarchy)
-
-Install the required Wayland capture and OCR tools:
+## Install (Arch / Omarchy)
 
 ```bash
-sudo pacman -S grim slurp hyprpicker tesseract tesseract-data-eng wl-clipboard
+sudo pacman -S --needed grim slurp tesseract tesseract-data-eng wl-clipboard
+# optional: zbar (QR codes), wtype (paste fallback), hyprpicker (freeze outside Omarchy), curl (Liquid)
 ```
 
-### Build from Source
-
-Ensure you have Rust and Cargo installed:
+Precompiled binary:
 
 ```bash
-git clone https://github.com/nodaysidle/nodaysidle-ocr-agent.git
-cd nodaysidle-ocr-agent
-cargo build --release
-cp target/release/nodaysidle-ocr-agent ~/.local/bin/
+curl -fsSL https://github.com/nodaysidle/nodaysidle-ocr-agent/releases/download/v0.3.0/nodaysidle-ocr-agent-v0.3.0-x86_64-unknown-linux-gnu.tar.gz \
+  | tar -xz -C ~/.local/bin/ nodaysidle-ocr-agent
 ln -sf nodaysidle-ocr-agent ~/.local/bin/way-ocr-agent
 ```
 
-Verify the installation:
+From source:
 
 ```bash
-nodaysidle-ocr-agent --help
+git clone https://github.com/nodaysidle/nodaysidle-ocr-agent.git && cd nodaysidle-ocr-agent
+cargo build --release --locked
+install -Dm755 target/release/nodaysidle-ocr-agent ~/.local/bin/nodaysidle-ocr-agent
+ln -sf nodaysidle-ocr-agent ~/.local/bin/way-ocr-agent
 ```
 
----
+`packaging/` has `PKGBUILD` (from source) and `PKGBUILD.bin` (release binary).
 
-## Compositor Configuration (Hyprland)
+## Bind a key (Hyprland Lua config)
 
-Add the following binding to your `~/.config/hypr/bindings.lua` (or `hyprland.conf`). On Omarchy, `SUPER + SHIFT + O` is bound to Obsidian by default, so unbind it first (or choose another key):
+`SUPER + SHIFT + O` opens Obsidian on Omarchy, so unbind it first, or pick another key:
 
 ```lua
--- Wayland Fast Screen-Region OCR and Code Context Injector for AI coding agents
 hl.unbind("SUPER + SHIFT + O")
-o.bind("SUPER + SHIFT + O", "Agent OCR Context Injector", "/home/arch/.local/bin/nodaysidle-ocr-agent")
+o.bind("SUPER + SHIFT + O", "OCR to clipboard", "~/.local/bin/nodaysidle-ocr-agent")
+-- or paste straight into the terminal/agent you were in:
+o.bind("SUPER + SHIFT + ALT + O", "OCR and paste", "~/.local/bin/nodaysidle-ocr-agent --paste")
 ```
 
-### vs `omarchy-capture-text`
-
-Omarchy 4.5 ships `omarchy-capture-text` (`SUPER + CTRL + PRINT`), which runs a similar `hyprpicker` -> `slurp` -> `grim` -> `tesseract` -> `wl-copy` pipeline and reads `OMARCHY_OCR_LANGS`. `nodaysidle-ocr-agent` adds automatic Markdown code/diagnostic fencing and optional `--inject` into focused Herdr/Tmux agent panes.
-
-Reload Hyprland:
-
-```bash
-hyprctl reload
-```
-
----
-
-## Command-Line Usage
+## Use
 
 ```text
-Fast Wayland Screen-Region OCR and Code Context Injector for AI coding agents and Herdr
-
 Usage: nodaysidle-ocr-agent [OPTIONS]
 
 Options:
-  -l, --lang <LANG>  Language code for Tesseract (defaults to eng) [default: eng]
-      --raw          Disable Markdown code fence detection and output raw extracted text
-  -i, --inject       Automatically inject formatted text into active agent pane (Herdr/Tmux) instead of clipboard only
-  -s, --stdout       Print extracted markdown to stdout
-  -h, --help         Print help
-  -V, --version      Print version
+  -l, --lang <LANG>   Tesseract language(s), e.g. eng or eng+slv [default: $OMARCHY_OCR_LANGS, else eng]
+      --raw           Copy the recognised text without Markdown code fences
+  -p, --paste         Paste the result into the window that was focused when you started (never presses Enter) [alias: --inject]
+  -s, --stdout        Also print the result to stdout
+      --no-ai         Never send text to the Liquid classifier, even when LIQUID_API_KEY is set
+      --image <PATH>  Read an image file instead of capturing the screen (`-` for stdin). With --stdout, only prints: no clipboard, no notification
 ```
 
-### Examples
+- **Selecting.** With Omarchy, the screen freezes, and you can drag a box or click a window to take all of it. Elsewhere it uses `hyprpicker` and `slurp`. Esc cancels quietly.
+- **Notification.** It shows what was copied ("Copied rust code · 42 words"), a three-line preview, and a warning when OCR confidence is low. Failures always notify, with the real reason, for example "install tesseract-data-deu".
+- **`--paste`.** It remembers the window focused at launch, and pastes there with Omarchy's universal paste (Ctrl+Shift+V in terminals, Ctrl+V elsewhere), or with `wtype` as a fallback. It never presses Enter. If focus moved to another window, it refuses, and the text stays on the clipboard.
+- **Scripting.** `nodaysidle-ocr-agent --image shot.png --stdout` (or `--image -` on stdin) prints the result and touches nothing else.
+- **One at a time.** A second press while a capture is open is ignored.
+- **Exit codes.** 0 on success or cancel, 2 when no text was found, 1 on any other error.
 
-#### Standard Region Crop to Clipboard
-```bash
-nodaysidle-ocr-agent
-```
-Prompts for selection, copies formatted markdown to clipboard, and sends a desktop notification.
+## Privacy and secrets
 
-#### Print Markdown Directly to Terminal / Pipe
-```bash
-nodaysidle-ocr-agent --stdout
-```
-Useful for shell scripting or piping directly into CLI commands:
-```bash
-nodaysidle-ocr-agent --stdout | agy
-```
+- **OCR is local.** Tesseract runs on your machine, and the pixels never leave RAM.
+- **Secret detection.** Text that looks like a secret is copied with `wl-copy --sensitive`, so clipboard managers skip their history, and the notification names the kind without showing it. Detected kinds:
+  - private key blocks
+  - `sk-…`, `ghp_…`, `github_pat_…`, `glpat-…`, `xox?-…`, `AKIA…`, `AIza…`, `sk_live_…`, `npm_…`, `hf_…`, `pypi-…`
+  - JWTs
+  - `password=`/`token:`-style assignments
+- **QR codes.** Their payloads are treated the same way, since they often hold TOTP seeds or Wi-Fi passwords.
+- **Optional Liquid classifier.** When `LIQUID_API_KEY` is set, up to 6000 characters of the recognised text are sent to Liquid's d1.2 API (`api.liquid.ai`, HTTPS only) for a second opinion on the language and on secrets.
+  - The clipboard is filled first, so the call never delays it.
+  - The call has a 2.5 s budget, and on any failure the local result stands.
+  - It is skipped automatically when a local secret is found.
+  - The key and text go to `curl` on stdin, so they never appear in the process list.
+  - `--no-ai` or `--raw` turns it off for a capture. Unset the key to turn it off for good.
 
-#### Auto-Dispatch into Background Agent Pane
-```bash
-nodaysidle-ocr-agent --inject
-```
-Identifies the active agent pane in Herdr or Tmux and injects the extracted code block directly into the agent's input stream.
-
----
-
-## Automated Test Suite
-
-Run the built-in regression and syntax recognition tests:
+## Develop
 
 ```bash
-cargo test
+cargo test                      # unit tests + TSV layout fixtures (no screen needed)
+cargo clippy --all-targets -- -D warnings
+python3 bench/ocr_bench.py --agent target/release/nodaysidle-ocr-agent   # needs python-pillow, tesseract
 ```
 
-Expected output:
-```text
-running 4 tests
-test test_detect_compiler_error ... ok
-test test_detect_json ... ok
-test test_detect_plain_prose ... ok
-test test_detect_rust_code ... ok
-
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-```
-
----
+Set `NODAYSIDLE_OCR_DEBUG=1` to print the preprocessing and OCR timings to stderr.
 
 ## License
 
-MIT License. Copyright (c) 2026 nodaysidle.
+MIT. Copyright (c) 2026 nodaysidle.

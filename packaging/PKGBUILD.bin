@@ -1,16 +1,17 @@
 # Maintainer: nodaysidle <team@nodaysidle.org>
 pkgname=nodaysidle-ocr-agent-bin
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
-pkgdesc='Fast Wayland screen-region OCR and code context injector for AI coding agents and Herdr (precompiled binary)'
+pkgdesc='Fast, layout-preserving Wayland screen-region OCR to clipboard, with code fences, secret handling and paste-back (precompiled binary)'
 arch=('x86_64')
 url='https://github.com/nodaysidle/nodaysidle-ocr-agent'
 license=('MIT')
 depends=('gcc-libs' 'glibc' 'grim' 'slurp' 'tesseract' 'tesseract-data-eng' 'wl-clipboard')
 optdepends=(
-  'herdr: terminal workspace manager for AI coding agents'
-  'tmux: terminal multiplexer'
-  'hyprpicker: freeze screen during region selection'
+  'hyprpicker: freeze the screen while selecting (outside Omarchy)'
+  'zbar: decode QR codes in the selection'
+  'wtype: paste fallback for --paste'
+  'curl: optional Liquid classifier (LIQUID_API_KEY)'
   'tesseract-data-slv: Slovenian OCR language data'
 )
 provides=('nodaysidle-ocr-agent' 'way-ocr-agent')

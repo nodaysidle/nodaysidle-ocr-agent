@@ -1,4 +1,31 @@
-# Release Notes: nodaysidle-ocr-agent v0.1.1
+# Release Notes: nodaysidle-ocr-agent
+
+## v0.3.0: Faster, layout-preserving OCR; no more clipboard stall (2026-12-08)
+
+- **Fixed: every capture took about 10 s and ended in "wl-copy timed out".** The forked `wl-copy` daemon inherited the output pipe, so the agent waited for an EOF that never came. Daemonizing tools are now awaited by exit status only. Every child process is killed on timeout or drop.
+- **About 2x faster, and more accurate.** Measured with `bench/ocr_bench.py`, JetBrains Mono 19 px in dark and light themes:
+
+  | | v0.2 | `omarchy-capture-text` | v0.3 |
+  |---|---|---|---|
+  | Time | 1062 ms | 871 ms | 461 ms |
+  | Character errors | 4.6 % | 4.2 % | 3.4 % |
+  | Code indentation correct | 38 % | 38 % | 100 % |
+
+  Capture is raw PPM. Grayscale conversion, dark-theme inversion and a 2x upscale (only for text under 16 px) are done in Rust. Tesseract runs single-threaded without its inverted second pass.
+- **Indentation and alignment are rebuilt** from tesseract's word boxes: indent depth, column alignment and blank lines. Tokens that tesseract splits, such as `json.load (handle)`, are rejoined.
+- **Code cleanup:** `—` becomes `->` or `--`, curly quotes become straight, a lone `¥` becomes `}`, and rustc's `-->` pointer is repaired. Fences grow past any backticks inside the text. Go, C/C++, SQL and YAML are detected locally.
+- **Secrets:** API keys, tokens, private keys, JWTs and `password=` assignments are copied with `wl-copy --sensitive`, kept out of the notification, and never sent to Liquid.
+- **QR codes** in the selection are decoded (zbar, QR only) and copied as sensitive.
+- **Selection:** Omarchy's `omarchy-capture-region` is used, so you can drag a box or click a window. It falls back to `hyprpicker` + `slurp`. The freeze is cleaned up on every exit path.
+- **`--paste`** (`--inject` still works) pastes into the window that was focused when you started, through Omarchy's universal paste with a `wtype` fallback. It refuses if focus moved, and never presses Enter. **The herdr and tmux pane injection is removed.**
+- **Notifications** show the kind, word count, a preview, a low-confidence warning and the paste result. Missing tools and language packs are reported before the screen freezes.
+- **Liquid:** the key and text go to `curl` on stdin, not argv. The clipboard is filled before the network call, and the budget is 2.5 s.
+- **`--image PATH|-`** OCRs a file or stdin. With `--stdout` it only prints.
+- Tests grew from 17 to 58, including layout fixtures that need no screen.
+
+## v0.2.0: Liquid classifier (2026-11-17)
+
+- Optional Liquid d1.2 System One classification, used when `LIQUID_API_KEY` is set (disable with `--no-ai`). It gives broader language and diagnostic detection and warns about captured secrets, falling back to local heuristics on any failure.
 
 ## v0.1.1 — Reliability, Safe Injection & Formatter Accuracy (2026-11-17)
 

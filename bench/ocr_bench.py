@@ -145,6 +145,8 @@ def prep_gray(img, scale):
 
 CONFIGS = {
     # name: (build image bytes, env, extra tesseract args)
+    # omarchy-capture-text: grim PNG straight into tesseract, default threads.
+    "omarchy-capture-text": (lambda im: encode(im, "PNG"), {}, ()),
     "v0.2 png@2x": (lambda im: encode(im.resize((im.width * 2, im.height * 2), Image.BILINEAR), "PNG"), {}, ()),
     "ppm@2x": (lambda im: encode(im.resize((im.width * 2, im.height * 2), Image.BILINEAR), "PPM"), {}, ()),
     "ppm@2x omp1": (lambda im: encode(im.resize((im.width * 2, im.height * 2), Image.BILINEAR), "PPM"), {"OMP_THREAD_LIMIT": "1"}, ()),
@@ -165,7 +167,7 @@ def run_agent(binary, data):
 def main():
     global FONT_PX
     ap = argparse.ArgumentParser()
-    ap.add_argument("--agent", help="nodaysidle-ocr-agent binary to bench via --bench-image")
+    ap.add_argument("--agent", help="nodaysidle-ocr-agent binary to bench via --image - --stdout --no-ai")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--only", help="comma-separated config names")
     ap.add_argument("--show", action="store_true", help="print recognised text")
