@@ -4,7 +4,7 @@ Updated 2026-12-08. Target: Arch Linux / Omarchy (Hyprland 0.57 with Lua config,
 
 ## Goal
 
-Take the screen-to-text agent to a production v0.3.0: select a region, then get clean text on the clipboard with indentation, code fences and secret handling, faster and more accurate than `omarchy-capture-text`, NormCap and similar tools. Optionally paste into the window you started from (Monstar, the user's terminal emulator). Then release v0.3.0 on GitHub (the owner approved push and release).
+Take the screen-to-text agent to a production v0.3.0: select a region, then get clean text on the clipboard with indentation, code fences and secret handling, faster and more accurate than `omarchy-capture-text`, NormCap and similar tools. Optionally paste into the window you started from (Monstar, the user's terminal emulator). v0.3.0 is released on GitHub (the owner approved push and release).
 
 ## Done
 
@@ -34,21 +34,16 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 
 ## Left
 
-1. Release: push `main`, then build the tarball from a clean `git archive` of the tag. It holds `nodaysidle-ocr-agent`, `LICENSE` and `README.md` at the top level. Tag `v0.3.0`, run `gh release create` with the tarball and its `.sha256`, then pin both PKGBUILD checksums and push.
-2. Verify the release: run the README `curl | tar` install into a scratch dir, and `makepkg` both PKGBUILDs without installing.
-3. Vault note: update `wiki/concepts/Nodaysidle-OCR-Agent.md` via the claude-obsidian save skill. The vault already has 4 lint issues that are not from this work; leave them alone and report them.
-4. Owner check: no human drag through SUPER+SHIFT+O has been done yet. Every automated run used `--image`, fake pickers, or a real picker with a fixed geometry.
+1. **Owner check.** Press SUPER+SHIFT+O and drag over real text, including once with `--paste` from Monstar. No human drag has been done yet. Every automated run used `--image`, fake pickers, or a real hyprpicker freeze with a fixed geometry.
+2. **Vault note.** Update `wiki/concepts/Nodaysidle-OCR-Agent.md` via the claude-obsidian save skill. The vault already has 4 lint issues that are not from this work; leave them alone and report them.
 
-## Key files
+## Released
 
-- `src/main.rs`: CLI and orchestration.
-- `src/proc.rs`: the child-process runner.
-- `src/image.rs`: preprocessing.
-- `src/layout.rs`: rebuilds layout from TSV.
-- `src/formatter.rs`: detects the kind, fixes glyphs and adds fences.
-- `src/secrets.rs`, `src/qr.rs`, `src/paste.rs`, `src/notify.rs`, `src/clipboard.rs`, `src/liquid.rs`, `src/capture.rs`, `src/ocr.rs`.
-- `bench/ocr_bench.py`: the accuracy and speed bench.
-- `tests/fixtures/`: TSV and ground truth.
+- Release `v0.3.0` (tag `e6b7695` → commit `8c89d3e`) is published as Latest.
+- Asset `nodaysidle-ocr-agent-v0.3.0-x86_64-unknown-linux-gnu.tar.gz` (sha256 `c1de88d1…`) holds the binary, LICENSE and README.
+- Source tarball sha256 `37ff7db3…`. Both PKGBUILDs are pinned and build with `makepkg` in a scratch dir; `check()` passes.
+- The README `curl | tar` install was verified against the live release.
+- `~/.local/bin/nodaysidle-ocr-agent` is the exact release binary. `way-ocr-agent` is a symlink to it.
 
 ## Since the first handoff
 
