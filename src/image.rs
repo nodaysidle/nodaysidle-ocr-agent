@@ -12,6 +12,11 @@
 /// Calibrated with bench/ocr_bench.py: JetBrains Mono at 14 px loses accuracy at 1x, 16 px does not.
 pub const SMALL_TEXT_PX: usize = 16;
 
+/// Lines this tall or taller (zoomed text, video, slides) are shrunk: tesseract
+/// drops lone `}` and `|` lines and misreads glyphs at 40 px and above.
+/// Calibrated with bench/ocr_bench.py at 28, 40 and 56 px.
+pub const LARGE_TEXT_PX: usize = 26;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gray {
     pub width: usize,
@@ -19,18 +24,23 @@ pub struct Gray {
     pub pixels: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
     /// Bytes to hand to tesseract.
     pub data: Vec<u8>,
-    /// 1 or 2: how much the image was upscaled.
-    pub scale: u32,
+    /// How much the image was resized: 2 for small text, 1/k for very large text.
+    pub scale: f32,
     /// The image was decoded and rewritten as dark-on-light grayscale.
     pub normalized: bool,
     /// The source had light text on a dark background and was inverted.
     pub inverted: bool,
+    /// Light and dark backgrounds were normalised region by region.
+    pub mixed: bool,
     /// False when the region is a flat colour: nothing to recognise.
     pub has_ink: bool,
+    /// For tall regions: horizontal strips cut at blank rows, as `(top row, PGM)`,
+    /// to recognise in parallel. Empty when `data` should be read whole.
+    pub bands: Vec<(usize, Vec<u8>)>,
     /// Median height of text lines in source pixels, if any were found.
     pub line_px: Option<usize>,
 }
@@ -236,6 +246,29 @@ pub fn text_line_height(img: &Gray, threshold: u8) -> Option<usize> {
 }
 
 /// Bilinear 2x upscale (matches what `grim -s 2` produced on scale-1 outputs).
+/// Shrink both dimensions by `k`, averaging each k×k block (a trailing partial
+/// row/column of blocks is dropped).
+pub fn downscale(img: &Gray, k: usize) -> Gray {
+    let (w, h) = (img.width / k, img.height / k);
+    let area = (k * k) as u32;
+    let mut out = Vec::with_capacity(w * h);
+    for by in 0..h {
+        for bx in 0..w {
+            let mut sum = 0u32;
+            for y in by * k..(by + 1) * k {
+                let row = &img.pixels[y * img.width + bx * k..y * img.width + (bx + 1) * k];
+                sum += row.iter().map(|&p| p as u32).sum::<u32>();
+            }
+            out.push(((sum + area / 2) / area) as u8);
+        }
+    }
+    Gray {
+        width: w,
+        height: h,
+        pixels: out,
+    }
+}
+
 pub fn upscale2(img: &Gray) -> Gray {
     let (w, h) = (img.width, img.height);
     let (ow, oh) = (w * 2, h * 2);
@@ -313,11 +346,11 @@ fn mixed_background_cutoff(medians: &[u8]) -> Option<u8> {
 fn invert_dark_regions(img: &mut Gray, cutoff: u8) {
     const RADIUS: usize = 24;
     let (w, h) = (img.width, img.height);
-    let mut integral = vec![0u32; (w + 1) * (h + 1)];
+    let mut integral = vec![0u64; (w + 1) * (h + 1)];
     for y in 0..h {
-        let mut row_sum = 0u32;
+        let mut row_sum = 0u64;
         for x in 0..w {
-            row_sum += img.pixels[y * w + x] as u32;
+            row_sum += img.pixels[y * w + x] as u64;
             integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + row_sum;
         }
     }
@@ -328,8 +361,8 @@ fn invert_dark_regions(img: &mut Gray, cutoff: u8) {
             let sum = integral[y1 * (w + 1) + x1] + integral[y0 * (w + 1) + x0]
                 - integral[y0 * (w + 1) + x1]
                 - integral[y1 * (w + 1) + x0];
-            let area = ((y1 - y0) * (x1 - x0)) as u32;
-            if sum < cutoff as u32 * area {
+            let area = ((y1 - y0) * (x1 - x0)) as u64;
+            if sum < cutoff as u64 * area {
                 let p = &mut img.pixels[y * w + x];
                 *p = 255 - *p;
             }
@@ -341,11 +374,13 @@ pub fn prepare(bytes: &[u8]) -> Prepared {
     let Some(mut img) = parse_pnm(bytes).or_else(|| decode_png(bytes)) else {
         return Prepared {
             data: bytes.to_vec(),
-            scale: 1,
+            scale: 1.0,
             normalized: false,
             inverted: false,
+            mixed: false,
             has_ink: true,
             line_px: None,
+            bands: Vec::new(),
         };
     };
 
@@ -358,48 +393,134 @@ pub fn prepare(bytes: &[u8]) -> Prepared {
     if hi - lo < 24 {
         return Prepared {
             data: Vec::new(),
-            scale: 1,
+            scale: 1.0,
             normalized: false,
             inverted: false,
+            mixed: false,
             has_ink: false,
             line_px: None,
+            bands: Vec::new(),
         };
     }
 
     // After this, text is dark on a light background everywhere, and `threshold`
     // separates ink (at or below it) from background.
-    let (inverted, threshold) = match mixed_background_cutoff(&tile_medians(&img)) {
+    let (inverted, mixed, threshold) = match mixed_background_cutoff(&tile_medians(&img)) {
         Some(cutoff) => {
             invert_dark_regions(&mut img, cutoff);
-            (true, otsu(&histogram(&img.pixels), total))
+            (true, true, otsu(&histogram(&img.pixels), total))
         }
         None if median(&hist, total) < 128 => {
             for p in img.pixels.iter_mut() {
                 *p = 255 - *p;
             }
             // Mirror the threshold; ink is now everything at or below it.
-            (true, (255 - otsu(&hist, total)).saturating_sub(1))
+            (true, false, (255 - otsu(&hist, total)).saturating_sub(1))
         }
-        None => (false, otsu(&hist, total)),
+        None => (false, false, otsu(&hist, total)),
     };
 
     let line_px = text_line_height(&img, threshold);
     let scale = match line_px {
-        Some(h) if h < SMALL_TEXT_PX => 2,
-        _ => 1,
+        Some(h) if h < SMALL_TEXT_PX => {
+            img = upscale2(&img);
+            2.0
+        }
+        Some(h) if h >= LARGE_TEXT_PX => {
+            // Bring the line height to roughly 14-21 px, where tesseract reads best.
+            let k = h.div_ceil(24).max(2);
+            img = downscale(&img, k);
+            1.0 / k as f32
+        }
+        _ => 1.0,
     };
-    if scale == 2 {
-        img = upscale2(&img);
-    }
+
+    let bands = line_px
+        .map(|h| {
+            band_cuts(
+                &img,
+                threshold,
+                ((h as f32 * scale) as usize).max(4),
+                max_bands(),
+            )
+        })
+        .unwrap_or_default()
+        .windows(2)
+        .map(|w| (w[0], encode_rows(&img, w[0], w[1])))
+        .collect();
 
     Prepared {
         data: encode_pgm(&img),
         scale,
         normalized: true,
         inverted,
+        mixed,
         has_ink: true,
         line_px,
+        bands,
     }
+}
+
+/// Up to 6 parallel tesseract processes: past that, model loading per process
+/// outweighs the split (bench: a 1270x1398 terminal, 3.5 s whole, 1.0 s in 4 bands).
+fn max_bands() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(6)
+}
+
+/// Rows at which to split a tall image into bands of at least 8 text lines,
+/// always in the middle of a blank gap so no glyph is cut. Returns the band
+/// boundaries including 0 and the height, or nothing when one band is best.
+pub fn band_cuts(img: &Gray, threshold: u8, line_px: usize, max_bands: usize) -> Vec<usize> {
+    let h = img.height;
+    let lines = h / (line_px + line_px / 4).max(1);
+    let bands = (lines / 8).min(max_bands);
+    if bands < 2 {
+        return Vec::new();
+    }
+    // Blank gaps between text lines: (first row, past-the-end row).
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (y, row) in img.pixels.chunks_exact(img.width).enumerate() {
+        let blank = row.iter().all(|&p| p > threshold);
+        match (blank, start) {
+            (true, None) => start = Some(y),
+            (false, Some(s)) => {
+                gaps.push((s, y));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let mut cuts = vec![0];
+    let window = h / bands / 3;
+    for i in 1..bands {
+        let ideal = h * i / bands;
+        let best = gaps
+            .iter()
+            .filter(|(a, b)| *a > 0 && *b < h && b - a >= 2)
+            .map(|(a, b)| (a + b) / 2)
+            .filter(|mid| mid.abs_diff(ideal) <= window)
+            .min_by_key(|mid| mid.abs_diff(ideal));
+        if let Some(cut) = best {
+            if cut > *cuts.last().unwrap_or(&0) + line_px * 2 {
+                cuts.push(cut);
+            }
+        }
+    }
+    if cuts.len() < 2 {
+        return Vec::new();
+    }
+    cuts.push(h);
+    cuts
+}
+
+fn encode_rows(img: &Gray, top: usize, bottom: usize) -> Vec<u8> {
+    let mut out = format!("P5\n{} {}\n255\n", img.width, bottom - top).into_bytes();
+    out.extend_from_slice(&img.pixels[top * img.width..bottom * img.width]);
+    out
 }
 
 #[cfg(test)]
@@ -513,7 +634,7 @@ mod tests {
             }
         });
         let prepared = prepare(&img);
-        assert!(prepared.inverted);
+        assert!(prepared.inverted && prepared.mixed);
         let out = parse_pnm(&prepared.data).unwrap();
         let half = |rows: std::ops::Range<usize>| -> Vec<u8> {
             rows.flat_map(|y| out.pixels[y * out.width..(y + 1) * out.width].to_vec())
@@ -551,18 +672,83 @@ mod tests {
         let prepared = prepare(&dark_theme_lines(10));
         assert!(prepared.inverted);
         assert_eq!(prepared.line_px, Some(10));
-        assert_eq!(prepared.scale, 2);
+        assert_eq!(prepared.scale, 2.0);
         let out = parse_pnm(&prepared.data).unwrap();
         assert_eq!((out.width, out.height), (120, 100));
         // Background became light.
         assert!(out.pixels[0] > 200);
     }
 
+    fn text_rows(lines: usize, line_h: usize, gap: usize) -> Gray {
+        let width = 50;
+        let height = lines * (line_h + gap);
+        let pixels = (0..height)
+            .flat_map(|y| {
+                let ink = y % (line_h + gap) < line_h;
+                (0..width).map(move |x| if ink && x % 4 == 0 { 0 } else { 255 })
+            })
+            .collect();
+        Gray {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     #[test]
-    fn large_text_keeps_native_size() {
+    fn tall_regions_are_cut_only_in_blank_gaps() {
+        let img = text_rows(64, 16, 6); // 64 lines, 22 px pitch
+        let cuts = band_cuts(&img, 128, 16, 4);
+        assert_eq!(cuts.len(), 5, "{cuts:?}");
+        assert_eq!((cuts[0], cuts[4]), (0, img.height));
+        for &c in &cuts[1..4] {
+            assert!(c % 22 >= 16, "cut {c} lands inside a text line");
+        }
+        assert!(cuts.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn short_regions_and_single_core_stay_whole() {
+        assert!(band_cuts(&text_rows(12, 16, 6), 128, 16, 6).is_empty());
+        assert!(band_cuts(&text_rows(64, 16, 6), 128, 16, 1).is_empty());
+        // No blank rows at all: never cut.
+        let solid = Gray {
+            width: 10,
+            height: 2000,
+            pixels: vec![0; 20_000],
+        };
+        assert!(band_cuts(&solid, 128, 16, 6).is_empty());
+    }
+
+    #[test]
+    fn normal_text_keeps_native_size() {
         let prepared = prepare(&dark_theme_lines(24));
         assert_eq!(prepared.line_px, Some(24));
-        assert_eq!(prepared.scale, 1);
+        assert_eq!(prepared.scale, 1.0);
+    }
+
+    #[test]
+    fn very_large_text_is_shrunk_toward_twenty_px_lines() {
+        let prepared = prepare(&dark_theme_lines(40));
+        assert_eq!(prepared.line_px, Some(40));
+        assert_eq!(prepared.scale, 0.5);
+        let out = parse_pnm(&prepared.data).unwrap();
+        assert_eq!((out.width, out.height), (30, 100));
+
+        let prepared = prepare(&dark_theme_lines(72));
+        assert_eq!(prepared.scale, 1.0 / 3.0);
+    }
+
+    #[test]
+    fn downscale_averages_blocks_and_drops_partial_edges() {
+        let img = Gray {
+            width: 5,
+            height: 2,
+            pixels: vec![0, 100, 200, 255, 9, 100, 200, 255, 255, 9],
+        };
+        let out = downscale(&img, 2);
+        assert_eq!((out.width, out.height), (2, 1));
+        assert_eq!(out.pixels, vec![100, 241]);
     }
 
     #[test]

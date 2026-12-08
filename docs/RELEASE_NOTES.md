@@ -12,6 +12,7 @@
   | Code indentation correct | 38 % | 38 % | 100 % |
 
   Capture is raw PPM. Grayscale conversion, dark-theme inversion and a 2x upscale (only for text under 16 px) are done in Rust. Tesseract runs single-threaded without its inverted second pass. Selections that mix light and dark backgrounds are inverted region by region, so both parts are read.
+- **Large regions are 4x faster, and large text reads correctly.** Tall selections are split at blank rows and the bands are read in parallel: a full terminal window takes 0.85 s instead of 3.7 s. Text with 26 px lines or taller (video, slides, zoomed views) is shrunk to the size tesseract reads best, so indentation stays at 100 % up to 96 px.
 - **Indentation and alignment are rebuilt** from tesseract's word boxes: indent depth, column alignment and blank lines. Tokens that tesseract splits, such as `json.load (handle)`, are rejoined.
 - **Code cleanup:** `—` becomes `->` or `--`, curly quotes become straight, a lone `¥` becomes `}`, and rustc's `-->` pointer is repaired. Fences grow past any backticks inside the text. Go, C/C++, SQL and YAML are detected locally.
 - **Secrets:** API keys, tokens, private keys, JWTs and `password=` assignments are copied with `wl-copy --sensitive`, kept out of the notification, and never sent to Liquid.
@@ -24,7 +25,7 @@
 - **`--image` accepts PNG** with the same preprocessing as a live capture, and rejects input that isn't an image with a clear message.
 - **`--image PATH|-`** OCRs a file or stdin. With `--stdout` it only prints.
 - **The release tarball now includes `LICENSE` and `README.md`**, which `PKGBUILD.bin` installs. The v0.2.0 tarball lacked them.
-- Tests grew from 17 to 67, including layout fixtures that need no screen.
+- Tests grew from 17 to 71, including layout fixtures that need no screen.
 
 ## v0.2.0: Liquid classifier (2026-11-17)
 

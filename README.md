@@ -29,6 +29,8 @@ def parse_config(path: str) -> dict:
 | Click a window instead of dragging | yes | no |
 | Errors reported in a notification | yes | silent exit |
 
+Large regions gain the most. A full 1270×1398 terminal window takes 0.85 s, against 3.7 s read as one image. Large and zoomed text, such as video, slides and presentations, keeps 100 % indentation and 3.4–3.9 % CER from 24 to 96 px, while `omarchy-capture-text` gets 31–38 % indentation and 4.2–5.9 % CER, and takes 1.8–2.4x as long.
+
 These numbers come from `bench/ocr_bench.py`. It renders code (Python, Rust), prose and a rustc diagnostic in JetBrains Mono 19 px in a dark and a light theme, then OCRs each one three times. Our number is the whole process: spawn, preprocessing, OCR and formatting. The `omarchy-capture-text` number is the tesseract call alone. Results hold at 12, 14 and 16 px too: 3.2–3.8 % CER and 100 % indentation.
 
 Where the speed and accuracy come from:
@@ -36,8 +38,8 @@ Where the speed and accuracy come from:
 - **Pixels stay in RAM** as raw PPM from `grim`. Nothing is written to disk.
 - **The image is prepared in Rust before tesseract sees it:**
   - It is converted to grayscale, and dark themes are inverted to dark-on-light, which lets tesseract skip its second, inverted pass.
-  - It is upscaled 2x only when text lines are under 16 px.
-  - Tesseract runs single-threaded, because its OpenMP threads cost more than they save on small regions.
+  - It is upscaled 2x only when text lines are under 16 px, and shrunk when they are 26 px or more. Tesseract reads best at about 14–24 px, and it drops lone `}` lines from very large text.
+  - Tesseract runs single-threaded, because its OpenMP threads cost more than they save. A tall region is cut into bands at blank rows instead, and the bands are read in parallel, up to 6 at once.
 - **Light and dark regions are handled separately.** A dark code block on a light page, or a light dialog over a dark editor, is normalised region by region, so both parts are read.
 - **The layout is rebuilt** from tesseract's word boxes: indentation, column alignment and blank lines, measured in character widths.
 

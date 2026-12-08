@@ -138,11 +138,16 @@ async fn run(cli: &Cli, scripted: bool) -> Result<(), OcrError> {
     );
     if debug {
         eprintln!(
-            "debug: prepare {:?} (scale {}x, line {:?} px, inverted {}), ocr+qr {:?}, conf {:.0}",
+            "debug: prepare {:?} (scale {:.1}x, line {:?} px, polarity {}), ocr+qr {:?}, conf {:.0}",
             prepared_at,
             prepared.scale,
             prepared.line_px,
-            prepared.inverted,
+            match (prepared.normalized, prepared.mixed, prepared.inverted) {
+                (false, ..) => "untouched",
+                (true, true, _) => "mixed",
+                (true, false, true) => "inverted",
+                (true, false, false) => "as-is",
+            },
             started.elapsed() - prepared_at,
             ocr.as_ref().map_or(0.0, |l| l.mean_conf),
         );

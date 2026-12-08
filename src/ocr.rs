@@ -70,22 +70,64 @@ impl OcrEngine {
         if !prepared.has_ink {
             return Err(OcrError::NoText);
         }
-        let output = cmd("tesseract")
-            .args(Self::tesseract_args(lang, prepared.normalized))
-            // Tesseract's OpenMP threads cost more than they save on screen-sized regions
-            // (bench/ocr_bench.py: about 25% faster single-threaded).
-            .env("OMP_THREAD_LIMIT", "1")
-            .stdin(prepared.data.clone())
-            .timeout_ms(20_000)
-            .run()
-            .await?
-            .success_or_tool("tesseract")?;
+        let words = if prepared.bands.is_empty() {
+            parse_tsv(&Self::tesseract_tsv(prepared.data.clone(), lang, prepared.normalized).await?)
+        } else {
+            // Tall regions: one tesseract per band, concurrently. Word boxes are moved
+            // back to page coordinates and line keys made unique per band.
+            let mut tasks = tokio::task::JoinSet::new();
+            for (index, (top, data)) in prepared.bands.iter().cloned().enumerate() {
+                let lang = lang.to_string();
+                let normalized = prepared.normalized;
+                tasks.spawn(async move {
+                    let tsv = Self::tesseract_tsv(data, &lang, normalized).await;
+                    (index, top, tsv)
+                });
+            }
+            let mut results = Vec::with_capacity(prepared.bands.len());
+            while let Some(joined) = tasks.join_next().await {
+                let (index, top, tsv) = joined.map_err(|e| OcrError::Io {
+                    context: "OCR task failed".to_string(),
+                    detail: e.to_string(),
+                })?;
+                results.push((index, top, tsv?));
+            }
+            results.sort_by_key(|(index, ..)| *index);
+            results
+                .into_iter()
+                .flat_map(|(index, top, tsv)| {
+                    parse_tsv(&tsv).into_iter().map(move |mut word| {
+                        word.top += top as i32;
+                        word.line.0 += index as u32 * 100_000;
+                        word
+                    })
+                })
+                .collect()
+        };
 
-        let layout = reconstruct(&parse_tsv(&String::from_utf8_lossy(&output.stdout)));
+        let layout = reconstruct(&words);
         if layout.text.trim().is_empty() {
             return Err(OcrError::NoText);
         }
         Ok(layout)
+    }
+
+    async fn tesseract_tsv(
+        image: Vec<u8>,
+        lang: &str,
+        normalized: bool,
+    ) -> Result<String, OcrError> {
+        let output = cmd("tesseract")
+            .args(Self::tesseract_args(lang, normalized))
+            // Tesseract's OpenMP threads cost more than they save, even on a full
+            // window (bench: 3.6 s at 1 thread, 4.5 s at 4). Bands parallelise instead.
+            .env("OMP_THREAD_LIMIT", "1")
+            .stdin(image)
+            .timeout_ms(20_000)
+            .run()
+            .await?
+            .success_or_tool("tesseract")?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 }
 

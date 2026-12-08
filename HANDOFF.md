@@ -34,12 +34,10 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 
 ## Left
 
-1. Bump to 0.3.0 (`Cargo.toml`, `Cargo.lock`). In the PKGBUILDs, drop herdr and tmux, and add zbar, curl and wtype as optdepends.
-2. Rewrite `README.md` and `docs/RELEASE_NOTES.md`. They still mention herdr, the old `--help` and old timings.
-3. Get an independent review of `a7c8d3f`, then consult the advisor before calling it done.
-4. Install `~/.local/bin/nodaysidle-ocr-agent` and the `way-ocr-agent` symlink. Verify the SUPER+SHIFT+O bind (`~/.config/hypr/bindings.lua:111`).
-5. Commit, push `main`, tag `v0.3.0`, and run `gh release create` with the tarball and sha256. Pin the PKGBUILD checksums and push.
-6. Update the vault note `wiki/concepts/Nodaysidle-OCR-Agent.md` via the claude-obsidian save skill.
+1. Release: push `main`, then build the tarball from a clean `git archive` of the tag. It holds `nodaysidle-ocr-agent`, `LICENSE` and `README.md` at the top level. Tag `v0.3.0`, run `gh release create` with the tarball and its `.sha256`, then pin both PKGBUILD checksums and push.
+2. Verify the release: run the README `curl | tar` install into a scratch dir, and `makepkg` both PKGBUILDs without installing.
+3. Vault note: update `wiki/concepts/Nodaysidle-OCR-Agent.md` via the claude-obsidian save skill. The vault already has 4 lint issues that are not from this work; leave them alone and report them.
+4. Owner check: no human drag through SUPER+SHIFT+O has been done yet. Every automated run used `--image`, fake pickers, or a real picker with a fixed geometry.
 
 ## Key files
 
@@ -52,7 +50,14 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 - `bench/ocr_bench.py`: the accuracy and speed bench.
 - `tests/fixtures/`: TSV and ground truth.
 
+## Since the first handoff
+
+- Review fixes are in `5e77b38`.
+- Large text is shrunk toward 14–24 px lines. Tall regions are read in parallel bands: a full window takes 0.85 s instead of 3.7 s.
+- PNG `--image` input gets the same preprocessing.
+- Installed: `~/.local/bin/nodaysidle-ocr-agent` 0.3.0. `way-ocr-agent` is now a symlink.
+
 ## Open questions
 
-- Upscaling only below 16 px (`SMALL_TEXT_PX`) was calibrated on JetBrains Mono renders only. Real HiDPI screenshots are not yet benched.
+- `SMALL_TEXT_PX` (16) and `LARGE_TEXT_PX` (26) were calibrated on JetBrains Mono renders and two real Monstar windows. Proportional UI fonts are not benched.
 - Tesseract drops lone `}` lines at 2x on some captures. That is a recognition miss, not a layout bug.
