@@ -18,7 +18,7 @@ optdepends=(
 provides=('nodaysidle-ocr-agent' 'way-ocr-agent')
 conflicts=('nodaysidle-ocr-agent')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/nodaysidle-ocr-agent-v$pkgver-$CARCH-unknown-linux-gnu.tar.gz")
-sha256sums=('c1de88d1878e07446751ca28798416d91a03f0b8b8a1fb34a5d92cdea02cd65e')
+sha256sums=('466cf4a4b03b4846564a5cc4849cd49fe4f403475e1957a572b32dc7c6b43847')
 
 package() {
   install -Dm755 "$srcdir/nodaysidle-ocr-agent" "$pkgdir/usr/bin/nodaysidle-ocr-agent"

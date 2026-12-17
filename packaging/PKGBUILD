@@ -19,7 +19,7 @@ optdepends=(
 provides=('nodaysidle-ocr-agent' 'way-ocr-agent')
 conflicts=('nodaysidle-ocr-agent-bin')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('37ff7db36a7cdd70bb56de08c65ae7c5e341d5f089ea24fb6859dac21460807e')
+sha256sums=('1fbb6b133888a00d51e33167da379a116d3631860bde39bfc7943db736618af4')
 
 prepare() {
   cd "$pkgname-$pkgver"
