@@ -155,14 +155,26 @@ async fn run(cli: &Cli, scripted: bool) -> Result<(), OcrError> {
 
     // A QR code in the selection wins: it is what a QR-only selection is for.
     if let Some(payload) = qr_payload {
+        // Whoever made the code chose these bytes: drop ESC and friends, so nothing can
+        // end a bracketed paste early.
+        let payload: String = payload
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
         if cli.stdout {
-            println!("{payload}");
+            emit(&payload);
         }
         if scripted {
             return Ok(());
         }
         clipboard::copy(&payload, true).await?;
-        let outcome = maybe_paste(cli, target.as_ref()).await;
+        let outcome = if cli.paste && payload.contains('\n') {
+            PasteOutcome::Failed {
+                reason: "the QR code holds several lines, check it first".to_string(),
+            }
+        } else {
+            maybe_paste(cli, target.as_ref()).await
+        };
         notify::send(&notify::build(&Summary {
             kind: &ContentKind::Prose,
             text: "",
@@ -189,7 +201,7 @@ async fn run(cli: &Cli, scripted: bool) -> Result<(), OcrError> {
 
     let liquid_key = std::env::var("LIQUID_API_KEY")
         .ok()
-        .filter(|k| !k.is_empty() && !cli.raw && !cli.no_ai && secret.is_none());
+        .filter(|k| !k.is_empty() && !scripted && !cli.raw && !cli.no_ai && secret.is_none());
 
     // Clipboard first, so the classifier's network round trip never delays it.
     // While Liquid may still call it a secret, the copy is sensitive: clipboard
@@ -224,7 +236,7 @@ async fn run(cli: &Cli, scripted: bool) -> Result<(), OcrError> {
     }
 
     if cli.stdout {
-        println!("{text}");
+        emit(&text);
     }
     if scripted {
         return Ok(());
@@ -243,6 +255,12 @@ async fn run(cli: &Cli, scripted: bool) -> Result<(), OcrError> {
     }))
     .await;
     Ok(())
+}
+
+/// Print for a script; a reader that closed the pipe early (`| head -1`) is not an error.
+fn emit(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout().lock(), "{text}");
 }
 
 async fn maybe_paste(cli: &Cli, target: Option<&paste::Window>) -> PasteOutcome {

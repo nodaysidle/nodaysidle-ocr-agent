@@ -24,6 +24,7 @@ const PREFIXES: &[(&str, usize, &str)] = &[
     ("ASIA", 20, "AWS access key"),
     ("AIza", 39, "Google API key"),
     ("sk_live_", 24, "Stripe secret key"),
+    ("sk_test_", 24, "Stripe secret key"),
     ("rk_live_", 24, "Stripe secret key"),
     ("npm_", 40, "npm token"),
     ("hf_", 34, "Hugging Face token"),
@@ -34,6 +35,7 @@ const PREFIXES: &[(&str, usize, &str)] = &[
 const KEY_WORDS: &[&str] = &[
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "api_key",
@@ -76,20 +78,59 @@ fn assigned_secret(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     KEY_WORDS.iter().any(|key| {
         lower.match_indices(key).any(|(at, _)| {
-            let after = lower[at + key.len()..].trim_start_matches(['"', '\'', ' ']);
+            let after = lower[at + key.len()..].trim_start_matches(QUOTES);
             let Some(value) = after.strip_prefix(['=', ':']) else {
                 return false;
             };
-            let value = value.trim_start().trim_start_matches(['"', '\'']);
+            let value = value.trim_start_matches(QUOTES);
+            // A named password is a secret whatever its shape; other key words need a token-like value.
+            if key.starts_with("pass") {
+                let value = value.split(QUOTES).next().unwrap_or("");
+                let strong = value.chars().any(|c| c.is_ascii_digit()) || value.len() >= 12;
+                return value.len() >= 6 && strong && !value.contains(['(', '<', '{', '$']);
+            }
             let token: String = value.chars().take_while(|c| token_chars(*c)).collect();
             token.len() >= 12 && token.chars().any(|c| c.is_ascii_digit())
         })
     })
 }
 
+/// Quotes as typed and as Tesseract returns them, plus the space around them.
+const QUOTES: &[char] = &[
+    '"', '\'', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}', ' ',
+];
+
+/// `scheme://user:password@host`, tolerating the space OCR puts after the colon.
+fn url_credentials(line: &str) -> bool {
+    line.match_indices("//").any(|(at, _)| {
+        if !line[..at].trim_end().ends_with(':') {
+            return false;
+        }
+        let authority = line[at + 2..].split(['/', ' ']).next().unwrap_or("");
+        authority
+            .rsplit_once('@')
+            .and_then(|(userinfo, _)| userinfo.split_once(':'))
+            .is_some_and(|(_, password)| !password.is_empty())
+    })
+}
+
+fn bearer_token(line: &str) -> bool {
+    line.to_ascii_lowercase()
+        .split_once("bearer ")
+        .is_some_and(|(_, rest)| {
+            let token: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| token_chars(*c))
+                .collect();
+            token.len() >= 20 && token.chars().any(|c| c.is_ascii_digit())
+        })
+}
+
 /// Name the first likely credential in `text`, if any.
 pub fn detect(text: &str) -> Option<&'static str> {
-    if text.contains("PRIVATE KEY-----") {
+    // OCR may merge the dashes into an em dash, so match the words alone.
+    if text.contains("PRIVATE KEY") && text.contains("BEGIN") {
         return Some("private key");
     }
     // Credential formats use [A-Za-z0-9_.-] only, so `=`, `:`, quotes and slashes split them
@@ -107,7 +148,7 @@ pub fn detect(text: &str) -> Option<&'static str> {
         }
     }
     text.lines()
-        .any(assigned_secret)
+        .any(|l| assigned_secret(l) || url_credentials(l) || bearer_token(l))
         .then_some("credential assignment")
 }
 

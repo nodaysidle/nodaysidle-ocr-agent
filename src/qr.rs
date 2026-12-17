@@ -7,9 +7,23 @@
 
 use crate::proc::cmd;
 
+/// Naming the format makes ImageMagick read the pipe directly. With a bare `-`
+/// it spools stdin to a file in $TMPDIR to sniff the type.
+fn stdin_spec(image: &[u8]) -> Option<&'static str> {
+    match image {
+        [b'P', b'1'..=b'6', ..] => Some("pnm:-"),
+        [0x89, b'P', b'N', b'G', ..] => Some("png:-"),
+        [0xff, 0xd8, 0xff, ..] => Some("jpeg:-"),
+        [b'G', b'I', b'F', b'8', ..] => Some("gif:-"),
+        [b'B', b'M', ..] => Some("bmp:-"),
+        _ => None, // TIFF and WebP need a seekable file: skip QR rather than spool
+    }
+}
+
 pub async fn decode(image: &[u8]) -> Option<String> {
+    let spec = stdin_spec(image)?;
     let output = cmd("zbarimg")
-        .args(["-q", "--raw", "-Sdisable", "-Sqrcode.enable", "-"])
+        .args(["-q", "--raw", "-Sdisable", "-Sqrcode.enable", spec])
         .stdin(image.to_vec())
         .timeout_ms(5000)
         .run()

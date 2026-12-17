@@ -214,6 +214,30 @@ impl CodeFormatter {
         (upper_stmt && upper_clause) || lower
     }
 
+    /// `(a, b) => …`, `(x => …`, `= x => …`: an arrow after a parameter list or a lone parameter.
+    fn has_js_arrow(line: &str) -> bool {
+        line.match_indices("=>").any(|(at, _)| {
+            let before = line[..at].trim_end();
+            let param =
+                before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+            before.ends_with(')')
+                || (param.len() < before.len() && param.trim_end().ends_with(['(', '=', ',']))
+        })
+    }
+
+    /// `import os`, `import a.b as c, d`: every comma-separated part is `name [as name]`.
+    fn is_py_import(line: &str) -> bool {
+        line.trim().strip_prefix("import ").is_some_and(|rest| {
+            rest.split(',').all(
+                |part| match part.split_whitespace().collect::<Vec<_>>()[..] {
+                    [name] => Self::is_ident(name),
+                    [name, "as", alias] => Self::is_ident(name) && Self::is_ident(alias),
+                    _ => false,
+                },
+            )
+        })
+    }
+
     pub fn detect_kind(text: &str) -> ContentKind {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -285,10 +309,36 @@ impl CodeFormatter {
             return code("bash");
         }
 
+        // 5b. Rust `match` arms and consts look like TypeScript, so unambiguous items go first
+        if Self::has_line_prefix(
+            &lines,
+            &[
+                "fn ",
+                "pub fn ",
+                "async fn ",
+                "pub async fn ",
+                "impl ",
+                "impl<",
+                "#[derive(",
+                "let mut ",
+            ],
+        ) && (trimmed.contains('{') || trimmed.contains("::"))
+            || lines.iter().any(|l| {
+                let t = l.trim();
+                t.starts_with("match ") && t.ends_with('{')
+            })
+        {
+            return code("rust");
+        }
+
         // 5. TypeScript / JavaScript before Python (handles `import { ... } from '...'`)
         let has_js_import =
             Self::has_line_prefix(&lines, &["import {", "import * as ", "import type "])
-                && trimmed.contains(" from ");
+                && trimmed.contains(" from ")
+                || lines.iter().any(|l| {
+                    l.trim_start().starts_with("import ")
+                        && (l.contains(" from '") || l.contains(" from \""))
+                });
         let has_js_decl =
             Self::has_line_prefix(
                 &lines,
@@ -304,22 +354,32 @@ impl CodeFormatter {
                     "export async ",
                     "export {",
                     "interface ",
-                    "type ",
                 ],
-            ) && (trimmed.contains('=') || trimmed.contains('{') || trimmed.contains('('));
+            ) && (trimmed.contains('=') || trimmed.contains('{') || trimmed.contains('('))
+                || lines.iter().any(|l| {
+                    l.trim_start()
+                        .strip_prefix("type ")
+                        .and_then(|rest| rest.split_once('='))
+                        .is_some_and(|(name, _)| {
+                            Self::is_ident(name.split('<').next().unwrap_or("").trim())
+                        })
+                });
         if has_js_import
             || has_js_decl
             || trimmed.contains("console.log(")
-            || (trimmed.contains("=>") && (trimmed.contains('(') || trimmed.contains('{')))
+            || lines.iter().any(|l| Self::has_js_arrow(l))
         {
             return code("typescript");
         }
 
         // 6. Python before Rust (handles Python 3.10+ `match`/`case` inside `def`)
-        let has_py_def = Self::has_line_prefix(&lines, &["def ", "async def ", "class "])
-            && trimmed.contains('(')
-            && trimmed.contains(':');
-        let has_py_import = (Self::has_line_prefix(&lines, &["import "])
+        let has_py_def = lines.iter().any(|l| {
+            let t = l.trim();
+            let def = t.starts_with("def ") || t.starts_with("async def ");
+            (def && t.contains('(') && (t.contains("):") || t.contains(") ->")))
+                || (t.starts_with("class ") && t.ends_with(':'))
+        });
+        let has_py_import = (lines.iter().any(|l| Self::is_py_import(l))
             && (lines.len() >= 2 || trimmed.contains(" as ")))
             || (Self::has_line_prefix(&lines, &["from "]) && trimmed.contains(" import "));
         let has_py_ctrl = Self::has_line_prefix(&lines, &["elif "]) && trimmed.contains(':');
