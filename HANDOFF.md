@@ -57,3 +57,25 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 
 - `SMALL_TEXT_PX` (16) and `LARGE_TEXT_PX` (26) were calibrated on JetBrains Mono renders and two real Monstar windows. Proportional UI fonts are not benched.
 - Tesseract drops lone `}` lines at 2x on some captures. That is a recognition miss, not a layout bug.
+
+## Audit 2026-12-17
+
+**Goal:** audit the code and propose improvements. The owner then approved applying the fixes.
+
+**Done:** full source read. The problems below were reproduced, and all but the em dash are fixed. `tests/audit_regressions.rs` covers the formatter and secret fixes; the QR, Liquid and closed-pipe fixes were checked by hand on the installed binary and have no automated test. 75/75 tests, fmt and clippy `-D warnings` pass. Line numbers are from before the fixes:
+- `qr.rs:12`: `zbarimg … -` writes the whole screenshot to a file in `/tmp` on each capture (tmpfs on this machine). `pnm:-` avoids it.
+- `secrets.rs`: misses ordinary passwords, `scheme://user:pass@host`, non-JWT bearer tokens and curly-quoted values. With `LIQUID_API_KEY` set, missed text goes to Liquid.
+- `main.rs:157`: QR control characters (`ESC[201~`) reach the output unchanged.
+- `formatter.rs:313`: Rust with `match` is fenced as `typescript`; some prose is fenced as code.
+- `formatter.rs:98`: a spaced em dash becomes `->` in comments and strings.
+- `--stdout` panics (exit 101) when the reader closes the pipe.
+
+**Installed:** `~/.local/bin/nodaysidle-ocr-agent` is now a local build with these fixes. It still reports 0.3.0, but it is no longer the published release binary. That one is kept as `nodaysidle-ocr-agent.v0.3.0.bak` beside it.
+
+**Left:** release the fixes; the em dash. From reading only, not fixed: the clipboard race after Liquid (`main.rs:222`), a possible double paste (`paste.rs:137`), picker failures treated as cancel (`capture.rs:97`, `120`).
+
+**Key files:** `src/qr.rs`, `src/secrets.rs`, `src/formatter.rs`, `src/main.rs`, `src/paste.rs`, `src/capture.rs`.
+
+**Behaviour changes:** `--image X --stdout` no longer calls Liquid. QR decoding is skipped for TIFF and WebP files. A QR code with several lines is copied but not auto-pasted.
+
+**Open questions:** version number for the next release.
