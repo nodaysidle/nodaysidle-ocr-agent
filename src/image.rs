@@ -68,9 +68,16 @@ fn parse_usize(token: Option<&[u8]>) -> Option<usize> {
     std::str::from_utf8(token?).ok()?.parse().ok()
 }
 
-/// Parse a binary PPM (P6) or PGM (P5) with maxval 255 into grayscale.
-/// Returns `None` for anything else (PNG, JPEG...), which is then passed to tesseract untouched.
-pub fn parse_pnm(bytes: &[u8]) -> Option<Gray> {
+struct PnmHeader {
+    width: usize,
+    height: usize,
+    channels: usize,
+    /// Offset of the first raster byte.
+    raster: usize,
+}
+
+/// The header of a binary PPM (P6) or PGM (P5) with maxval 255.
+fn pnm_header(bytes: &[u8]) -> Option<PnmHeader> {
     let mut pos = 0;
     let magic = next_token(bytes, &mut pos)?;
     let channels = match magic {
@@ -88,6 +95,23 @@ pub fn parse_pnm(bytes: &[u8]) -> Option<Gray> {
         pos += 2;
     } else {
         pos += 1;
+    }
+    Some(PnmHeader {
+        width,
+        height,
+        channels,
+        raster: pos,
+    })
+}
+
+/// Parse a binary PPM (P6) or PGM (P5) with maxval 255 into grayscale.
+/// Returns `None` for anything else (PNG, JPEG...), which is then passed to tesseract untouched.
+pub fn parse_pnm(bytes: &[u8]) -> Option<Gray> {
+    let header = pnm_header(bytes)?;
+    let (width, height, channels, pos) =
+        (header.width, header.height, header.channels, header.raster);
+    if !pixel_count_ok(width, height) {
+        return None;
     }
     let len = width.checked_mul(height)?.checked_mul(channels)?;
     let raster = bytes.get(pos..pos.checked_add(len)?)?;
@@ -132,7 +156,7 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
     ((299 * r as u32 + 587 * g as u32 + 114 * b as u32) / 1000) as u8
 }
 
-const MAX_IMAGE_PIXELS: usize = 64_000_000;
+pub const MAX_IMAGE_PIXELS: usize = 64_000_000;
 
 fn pixel_count_ok(width: usize, height: usize) -> bool {
     width > 0
@@ -140,6 +164,14 @@ fn pixel_count_ok(width: usize, height: usize) -> bool {
         && width
             .checked_mul(height)
             .is_some_and(|pixels| pixels <= MAX_IMAGE_PIXELS)
+}
+
+/// Width and height of a PNG or PNM whose header declares more pixels than
+/// `MAX_IMAGE_PIXELS`, read before any pixel is decoded.
+pub fn oversized_dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
+    png_dimensions(bytes)
+        .or_else(|| pnm_header(bytes).map(|h| (h.width, h.height)))
+        .filter(|&(w, h)| w > 0 && h > 0 && !pixel_count_ok(w, h))
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
@@ -439,7 +471,11 @@ fn no_ink() -> Prepared {
 
 /// Prepare captured bytes for OCR. Non-PNM/PNG input passes through unchanged.
 pub fn prepare(bytes: &[u8]) -> Prepared {
-    if png_dimensions(bytes).is_some_and(|(w, h)| !pixel_count_ok(w, h)) {
+    // The pipeline rejects these first with a clear error; never decode one here.
+    // A PNG header declaring zero width or height has nothing to read either.
+    if oversized_dimensions(bytes).is_some()
+        || png_dimensions(bytes).is_some_and(|(w, h)| !pixel_count_ok(w, h))
+    {
         return no_ink();
     }
     let Some(mut img) = parse_pnm(bytes).or_else(|| decode_png(bytes)) else {

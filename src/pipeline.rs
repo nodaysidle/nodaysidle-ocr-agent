@@ -32,18 +32,42 @@ fn resolve_lang(flag: Option<String>, env: Option<String>) -> String {
         .unwrap_or_else(|| "eng".to_string())
 }
 
+/// Largest `--image` input read: a P6 at the pixel limit is 192 MB plus its header.
+pub const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+fn too_big() -> OcrError {
+    OcrError::BadImage(format!(
+        "input is larger than {} MiB",
+        MAX_INPUT_BYTES / (1024 * 1024)
+    ))
+}
+
 fn read_image(path: &Path) -> Result<Vec<u8>, OcrError> {
     let io_err = |e: std::io::Error| OcrError::Io {
         context: format!("Failed to read {}", path.display()),
         detail: e.to_string(),
     };
+    let mut buf = Vec::new();
+    // One byte past the limit tells an oversized stream from one exactly at it.
     if path.as_os_str() == "-" {
-        let mut buf = Vec::new();
-        std::io::stdin().read_to_end(&mut buf).map_err(io_err)?;
-        Ok(buf)
+        std::io::stdin()
+            .lock()
+            .take(MAX_INPUT_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(io_err)?;
     } else {
-        std::fs::read(path).map_err(io_err)
+        let file = std::fs::File::open(path).map_err(io_err)?;
+        if file.metadata().map_err(io_err)?.len() > MAX_INPUT_BYTES {
+            return Err(too_big());
+        }
+        file.take(MAX_INPUT_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(io_err)?;
     }
+    if buf.len() as u64 > MAX_INPUT_BYTES {
+        return Err(too_big());
+    }
+    Ok(buf)
 }
 
 /// Fail before the screen freezes, not after the user has dragged a box.
@@ -66,6 +90,12 @@ async fn preflight(options: &Options, lang: &str, scripted: bool) -> Result<(), 
 fn emit(text: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stdout().lock(), "{text}");
+}
+
+/// Print a diagnostic line. Unlike `eprintln!`, a closed stderr is not a panic.
+pub fn emit_stderr(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{text}");
 }
 
 fn sanitize_qr_payload(payload: &str) -> String {
@@ -109,6 +139,12 @@ pub async fn run(options: &Options) -> Result<(), OcrError> {
             "not a PNG, JPEG, GIF, BMP, TIFF, WebP or PNM image".to_string(),
         ));
     }
+    if let Some((width, height)) = image::oversized_dimensions(&image_bytes) {
+        return Err(OcrError::BadImage(format!(
+            "{width}x{height} is over the {} megapixel limit",
+            image::MAX_IMAGE_PIXELS / 1_000_000
+        )));
+    }
 
     let debug = std::env::var_os("NODAYSIDLE_OCR_DEBUG").is_some();
     let started = std::time::Instant::now();
@@ -119,7 +155,7 @@ pub async fn run(options: &Options) -> Result<(), OcrError> {
         qr::decode(&image_bytes)
     );
     if debug {
-        eprintln!(
+        emit_stderr(&format!(
             "debug: prepare {:?} (scale {:.1}x, line {:?} px, polarity {}), ocr+qr {:?}, conf {:.0}",
             prepared_at,
             prepared.scale,
@@ -132,7 +168,7 @@ pub async fn run(options: &Options) -> Result<(), OcrError> {
             },
             started.elapsed() - prepared_at,
             ocr.as_ref().map_or(0.0, |l| l.mean_conf),
-        );
+        ));
     }
 
     // A QR code in the selection wins: it is what a QR-only selection is for.
@@ -175,7 +211,11 @@ pub async fn run(options: &Options) -> Result<(), OcrError> {
         CodeFormatter::format_layout(&layout, None)
     };
     if debug {
-        eprintln!("debug: kind {}, secret {:?}", kind.label(), secret);
+        emit_stderr(&format!(
+            "debug: kind {}, secret {:?}",
+            kind.label(),
+            secret
+        ));
     }
 
     let liquid_key = std::env::var("LIQUID_API_KEY")
@@ -224,15 +264,16 @@ pub async fn run(options: &Options) -> Result<(), OcrError> {
         }
     }
     if debug {
-        eprintln!("debug: liquid {liquid_verdict:?}");
+        emit_stderr(&format!("debug: liquid {liquid_verdict:?}"));
     }
-    // A clean verdict updates the clipboard so the text reaches history; never
-    // overwrite a clipboard that changed while Liquid was in flight.
-    if !scripted && copied.is_ok() && (secret.is_none() || reformatted) {
+    // Only a Liquid run made a provisional (sensitive) copy: a clean verdict updates
+    // it so the text reaches history. Without Liquid the first copy is already final.
+    // Never overwrite a clipboard that changed while Liquid was in flight.
+    if liquid_key.is_some() && !scripted && copied.is_ok() && (secret.is_none() || reformatted) {
         if clipboard::matches(&clipboard_text).await {
             copied = clipboard::copy(&text, secret.is_some()).await;
         } else if debug {
-            eprintln!("debug: clipboard changed during Liquid; not overwriting");
+            emit_stderr("debug: clipboard changed during Liquid; not overwriting");
         }
     }
 

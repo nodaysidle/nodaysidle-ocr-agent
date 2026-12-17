@@ -83,3 +83,41 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 **Behaviour changes:** `--image X --stdout` no longer calls Liquid. QR decoding is skipped for TIFF and WebP files. A QR code with several lines is copied but not auto-pasted.
 
 **Open questions:** version number for the next release.
+## Review and fix pass 2 — 2026-12-17
+
+**Goal:** a full review and fix pass (pasted brief). Read every file, report findings with `file:line`, fix every Critical/High/Medium finding and the safe Low ones, add tests in `tests/`, and finish with fmt, clippy `-D warnings` and tests all passing. No commit unless the owner asks.
+
+**Done:**
+- Baseline at `2a361a9`: 93 tests pass and clippy is clean.
+- Reproduced:
+  - Secret gaps: `SECRET_KEY`, `secret_key_base`, `SIGNING_KEY`, `ENCRYPTION_KEY` and `--password VALUE` are not detected.
+  - An image over 64 Mpx is reported as "No text found".
+  - A 72 Mpx PGM peaks at about 1 GB RSS.
+  - Every capture without Liquid runs an extra `wl-paste` and a second `wl-copy`.
+  - A closed stderr makes the binary panic with exit 101.
+  - `--image /dev/zero` is read without a bound.
+  - SIGHUP leaves the picker's children orphaned.
+  - `notify::preview(_, _, 0)` underflows.
+
+**Found by reading, not run:** slurp exits 1 with `selection cancelled` on Esc (that string is in the slurp binary), and the fallback picker reported this as an error.
+
+**Behaviour changes:**
+- A PNM or PNG over 64 Mpx is an `Unreadable image` error (exit 1), where before it was "No text found" (exit 2).
+- `--image` input over 256 MiB is refused.
+- slurp Esc exits 0 with no notification.
+- SIGHUP is handled and exits 129.
+- Without Liquid the clipboard is written once.
+
+**Secret detection:** `--with-token X` (a gh-style flag whose key word is not in `KEY_WORDS`) is still not detected.
+
+**Fixed (uncommitted):**
+- Each reproduced issue above is fixed and has a test: 13 new tests in `tests/pipeline_tests.rs` and `tests/review_regressions.rs`, plus one unit test in `capture.rs`. That makes 107 tests; fmt and clippy `-D warnings` are clean.
+- A rerun of the new tests against the old source was blocked by the permission classifier (a git worktree or archive in the scratchpad). Each bug had already been reproduced against the pre-fix binary.
+
+**Left:**
+- `proc.rs:240,245` still read child stdout and stderr without a bound. They are left as they are: the children are local tools, and grim's output is bounded by the selection.
+- Commit, then release once the owner asks.
+
+**Key files:** `src/secrets.rs`, `src/capture.rs`, `src/image.rs`, `src/pipeline.rs`, `src/main.rs`, `src/notify.rs`, `tests/pipeline_tests.rs`.
+
+**Open questions:** none.

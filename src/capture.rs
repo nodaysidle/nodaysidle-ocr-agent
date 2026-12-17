@@ -89,6 +89,14 @@ fn is_quiet_cancel(code: Option<i32>, stderr: &[u8]) -> bool {
     code == Some(1) && stderr.iter().all(u8::is_ascii_whitespace)
 }
 
+/// slurp prints this to stderr and exits 1 when the user presses Escape.
+const SLURP_CANCELLED: &str = "selection cancelled";
+
+fn is_slurp_cancel(code: Option<i32>, stderr: &[u8]) -> bool {
+    is_quiet_cancel(code, stderr)
+        || (code == Some(1) && last_non_empty_line(stderr) == SLURP_CANCELLED)
+}
+
 async fn pick_with_omarchy() -> Result<(Freeze, String), OcrError> {
     let output = cmd(PICKER)
         .args(["smart", "--keep-freeze"])
@@ -125,7 +133,7 @@ async fn pick_with_slurp() -> Result<(Freeze, String), OcrError> {
     };
     let output = cmd("slurp").timeout_ms(SELECTION_TIMEOUT_MS).run().await?;
     if !output.status.success() {
-        if is_quiet_cancel(output.status.code(), &output.stderr) {
+        if is_slurp_cancel(output.status.code(), &output.stderr) {
             return Err(OcrError::Cancelled);
         }
         return Err(OcrError::Tool {
@@ -190,6 +198,15 @@ mod tests {
         assert!(!is_quiet_cancel(Some(1), b"cannot connect"));
         assert!(!is_quiet_cancel(Some(2), b""));
         assert!(!is_quiet_cancel(None, b""));
+    }
+
+    #[test]
+    fn slurp_escape_is_a_cancel_but_its_errors_are_not() {
+        assert!(is_slurp_cancel(Some(1), b"selection cancelled\n"));
+        assert!(is_slurp_cancel(Some(1), b""));
+        assert!(!is_slurp_cancel(Some(1), b"cannot connect to Wayland\n"));
+        assert!(!is_slurp_cancel(Some(2), b"selection cancelled\n"));
+        assert!(!is_slurp_cancel(None, b"selection cancelled\n"));
     }
 
     #[test]

@@ -57,6 +57,7 @@ cat > "$FAKE_CLIPBOARD"
         sandbox.tool(
             "wl-paste",
             r#"#!/bin/sh
+printf 'wl-paste\n' >> "$FAKE_LOG"
 if [ -f "$FAKE_CLIPBOARD" ]; then
   cat "$FAKE_CLIPBOARD"
 else
@@ -151,7 +152,7 @@ printf '%s' '{"answers":{"content_kind":{"choice":"prose","confidence":0.9},"con
         path
     }
 
-    fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    fn command(&self, args: &[&str], envs: &[(&str, &str)]) -> Command {
         let path = format!(
             "{}:{}",
             self.bin.display(),
@@ -172,7 +173,23 @@ printf '%s' '{"answers":{"content_kind":{"choice":"prose","confidence":0.9},"con
         for (key, value) in envs {
             command.env(key, value);
         }
-        command.output().unwrap()
+        command
+    }
+
+    fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        self.command(args, envs).output().unwrap()
+    }
+
+    /// PATH holding only the fake tools, so the real picker and hyprpicker are
+    /// out of reach and the hyprpicker + slurp fallback runs.
+    fn fakes_only_path(&self) -> String {
+        self.bin.display().to_string()
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> String {
+        let path = self.dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
     }
 
     fn log(&self) -> String {
@@ -348,4 +365,164 @@ fn paste_does_not_fall_back_after_an_ambiguous_dispatch_failure() {
     assert!(out.status.success(), "{:?}", out);
     assert!(!sandbox.log().contains("wtype"), "{}", sandbox.log());
     assert!(sandbox.notify().contains("Not pasted: dispatch failed"));
+}
+
+#[test]
+fn without_liquid_the_clipboard_is_written_once_and_never_read_back() {
+    let sandbox = Sandbox::new("no-liquid");
+    let image = sandbox.image_str();
+    let out = sandbox.run(&["--image", &image], &[]);
+    assert!(out.status.success(), "{:?}", out);
+    let log = sandbox.log();
+    let copies: Vec<&str> = log.lines().filter(|l| l.starts_with("wl-copy")).collect();
+    assert_eq!(copies.len(), 1, "{log}");
+    assert!(!copies[0].contains("--sensitive"), "{log}");
+    assert!(!log.contains("wl-paste"), "{log}");
+    assert_eq!(sandbox.clipboard(), "hello");
+}
+
+#[test]
+fn slurp_escape_is_a_quiet_cancel() {
+    let sandbox = Sandbox::new("slurp-cancel");
+    sandbox.tool(
+        "slurp",
+        "#!/bin/sh\nprintf 'selection cancelled\\n' >&2\nexit 1\n",
+    );
+    let path = sandbox.fakes_only_path();
+    let out = sandbox.run(&[], &[("PATH", &path)]);
+    assert_eq!(out.status.code(), Some(0), "{:?}", out);
+    assert!(out.stderr.is_empty(), "{:?}", out);
+    assert!(sandbox.notify().is_empty());
+}
+
+#[test]
+fn slurp_failure_is_still_reported() {
+    let sandbox = Sandbox::new("slurp-error");
+    sandbox.tool(
+        "slurp",
+        "#!/bin/sh\nprintf 'cannot connect to Wayland\\n' >&2\nexit 1\n",
+    );
+    let path = sandbox.fakes_only_path();
+    let out = sandbox.run(&[], &[("PATH", &path)]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("slurp failed: cannot connect to Wayland"),
+        "{stderr}"
+    );
+    assert!(sandbox.notify().contains("cannot connect to Wayland"));
+}
+
+fn assert_rejected_as_too_large(out: &Output, detail: &str) {
+    assert_eq!(out.status.code(), Some(1), "{:?}", out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Unreadable image"), "{stderr}");
+    assert!(stderr.contains(detail), "{stderr}");
+    assert!(!stderr.contains("No text found"), "{stderr}");
+}
+
+#[test]
+fn oversized_png_is_an_image_error_not_no_text() {
+    let sandbox = Sandbox::new("big-png");
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    png.extend_from_slice(&9000u32.to_be_bytes());
+    png.extend_from_slice(&8000u32.to_be_bytes());
+    png.extend_from_slice(&[8, 0, 0, 0, 0]);
+    let image = sandbox.write("big.png", &png);
+    let out = sandbox.run(&["--image", &image, "--stdout"], &[]);
+    assert_rejected_as_too_large(&out, "9000x8000 is over the 64 megapixel limit");
+}
+
+#[test]
+fn oversized_pnm_is_rejected_from_its_header() {
+    let sandbox = Sandbox::new("big-pnm");
+    // Only the header: the size check must not need the 72 MB raster.
+    let image = sandbox.write("big.pgm", b"P5\n9000 8000\n255\n");
+    let out = sandbox.run(&["--image", &image, "--stdout"], &[]);
+    assert_rejected_as_too_large(&out, "9000x8000 is over the 64 megapixel limit");
+}
+
+#[test]
+fn input_over_the_byte_limit_is_refused() {
+    let sandbox = Sandbox::new("big-file");
+    let image = sandbox.write("huge.ppm", b"P6\n");
+    // Sparse: the size is checked before anything is read.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_len(300 * 1024 * 1024)
+        .unwrap();
+    let out = sandbox.run(&["--image", &image, "--stdout"], &[]);
+    assert_rejected_as_too_large(&out, "input is larger than 256 MiB");
+}
+
+#[test]
+fn endless_input_stream_is_cut_off() {
+    let sandbox = Sandbox::new("dev-zero");
+    let out = sandbox.run(&["--image", "/dev/zero", "--stdout"], &[]);
+    assert_rejected_as_too_large(&out, "input is larger than 256 MiB");
+}
+
+#[test]
+fn closed_stderr_does_not_panic() {
+    let sandbox = Sandbox::new("closed-stderr");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = sandbox
+        .command(&["--image", "/nonexistent/shot.png", "--stdout"], &[])
+        .stderr(writer)
+        .status()
+        .unwrap();
+    // 101 would be a panic from writing the error message.
+    assert_eq!(status.code(), Some(1));
+}
+
+fn alive(pid: &str) -> bool {
+    // A zombie waiting for init to reap it is already dead.
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit(") ")
+            .next()
+            .is_some_and(|s| !s.starts_with('Z'))
+    })
+}
+
+#[test]
+fn hangup_tears_down_the_picker_and_its_children() {
+    let sandbox = Sandbox::new("sighup");
+    let pid_file = sandbox.dir.join("picker_child.pid");
+    sandbox.tool(
+        "omarchy-capture-region",
+        &format!(
+            "#!/bin/sh\nsleep 300 &\necho $! > {}\nwait\n",
+            pid_file.display()
+        ),
+    );
+    let mut agent = sandbox.command(&[], &[]).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let child_pid = loop {
+        let pid = fs::read_to_string(&pid_file).unwrap_or_default();
+        if !pid.trim().is_empty() {
+            break pid.trim().to_string();
+        }
+        assert!(std::time::Instant::now() < deadline, "picker never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let sent = Command::new("kill")
+        .args(["-HUP", &agent.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = agent.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while alive(&child_pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let survived = alive(&child_pid);
+    // Clean up before any assert can fail and leave the sleep behind.
+    if survived {
+        let _ = Command::new("kill").arg(&child_pid).status();
+    }
+    assert_eq!(status.code(), Some(129), "{status:?}");
+    assert!(!survived, "the picker's child outlived the agent");
 }

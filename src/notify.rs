@@ -54,7 +54,7 @@ pub fn preview(text: &str, max_lines: usize, max_chars: usize) -> String {
         .map(|l| {
             let l = l.trim_end();
             if l.chars().count() > max_chars {
-                let cut: String = l.chars().take(max_chars - 1).collect();
+                let cut: String = l.chars().take(max_chars.saturating_sub(1)).collect();
                 format!("{cut}…")
             } else {
                 l.to_string()

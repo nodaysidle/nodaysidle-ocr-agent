@@ -72,24 +72,27 @@ fn acquire_instance_lock(dir: &Path) -> Result<Option<std::fs::File>, OcrError> 
     }
 }
 
-/// Resolves with the shell exit code for the first SIGINT or SIGTERM.
+/// Resolves with the shell exit code for the first SIGINT, SIGTERM or SIGHUP
+/// (the terminal that started a capture closed).
 async fn shutdown_signal() -> i32 {
     use tokio::signal::unix::{signal, SignalKind};
-    let (Ok(mut int), Ok(mut term)) = (
+    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
         signal(SignalKind::interrupt()),
         signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
     ) else {
         return std::future::pending().await;
     };
     tokio::select! {
         _ = int.recv() => 130,
         _ = term.recv() => 143,
+        _ = hup.recv() => 129,
     }
 }
 
 async fn report(err: &OcrError, scripted: bool) {
     let msg = err.notification_message();
-    eprintln!("{} {msg}", "error:".red().bold());
+    pipeline::emit_stderr(&format!("{} {msg}", "error:".red().bold()));
     if !scripted {
         notify::send(&notify::error(&msg)).await;
     }
@@ -120,7 +123,7 @@ async fn main() {
             Ok(Some(lock)) => Some(lock),
             // A second keypress while a capture is open: nothing to report.
             Ok(None) => {
-                eprintln!("nodaysidle-ocr-agent is already running");
+                pipeline::emit_stderr("nodaysidle-ocr-agent is already running");
                 return;
             }
             Err(err) => {
@@ -132,7 +135,7 @@ async fn main() {
         None
     };
 
-    // On SIGINT/SIGTERM drop the pipeline instead of dying in place, so the
+    // On SIGINT/SIGTERM/SIGHUP drop the pipeline instead of dying in place, so the
     // freeze, the picker and every child are torn down by their destructors.
     let outcome = tokio::select! {
         result = pipeline::run(&options) => Ok(result),

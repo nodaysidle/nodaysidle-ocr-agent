@@ -31,7 +31,7 @@ const PREFIXES: &[(&str, usize, &str)] = &[
     ("pypi-", 50, "PyPI token"),
 ];
 
-/// Words that, followed by `=` or `:` and a long value, name a secret assignment.
+/// Words that, followed by `=` or `:` and a long value (or as a `--flag VALUE`), name a secret.
 const KEY_WORDS: &[&str] = &[
     "password",
     "passwd",
@@ -44,6 +44,11 @@ const KEY_WORDS: &[&str] = &[
     "access_key",
     "private_key",
     "client_secret",
+    "secret_key",
+    "secret_key_base",
+    "signing_key",
+    "encryption_key",
+    "master_key",
 ];
 
 fn token_chars(c: char) -> bool {
@@ -94,9 +99,13 @@ fn assigned_secret(line: &str) -> bool {
                 return false;
             }
             let after = lower[end..].trim_start_matches(QUOTES);
+            // `--password VALUE`: a command-line flag takes its value after a space.
+            let flag_value =
+                (lower[..at].ends_with("--") && lower[end..].starts_with(' ')).then_some(after);
             let Some(value) = after
                 .strip_prefix(":=")
                 .or_else(|| after.strip_prefix(['=', ':']))
+                .or(flag_value)
             else {
                 return false;
             };
