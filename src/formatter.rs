@@ -47,7 +47,7 @@ impl CodeFormatter {
     fn format_cleaned(cleaned: &str, kind: ContentKind) -> (String, ContentKind) {
         match &kind {
             ContentKind::Code(lang) => {
-                let code = Self::fix_code_glyphs(cleaned);
+                let code = Self::fix_code_glyphs(cleaned, lang);
                 (Self::fence(&code, lang), kind)
             }
             ContentKind::Diagnostic => (
@@ -70,9 +70,9 @@ impl CodeFormatter {
         format!("{ticks}{lang}\n{body}\n{ticks}")
     }
 
-    /// Undo substitutions OCR makes in code: curly quotes, dashes that were `->`
-    /// (spaced) or `--` (option prefix), and lone closing braces read as `¥`.
-    fn fix_code_glyphs(code: &str) -> String {
+    /// Undo substitutions OCR makes in code: curly quotes, dashes that were `->` or `--`,
+    /// and lone closing braces read as `¥`.
+    fn fix_code_glyphs(code: &str, lang: &str) -> String {
         code.lines()
             .map(|line| {
                 let trimmed = line.trim();
@@ -80,43 +80,167 @@ impl CodeFormatter {
                     let indent = &line[..line.len() - line.trim_start().len()];
                     return format!("{indent}}}");
                 }
-                Self::fix_line_glyphs(line)
+                Self::fix_line_glyphs(line, lang)
             })
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    fn fix_line_glyphs(line: &str) -> String {
+    /// Tesseract reads both `->` and a real em dash as `—`, so a dash only becomes an arrow
+    /// where the code around it calls for one. Comments and strings keep their dashes.
+    fn fix_line_glyphs(line: &str, lang: &str) -> String {
+        let chars: Vec<char> = line
+            .chars()
+            .map(|c| match c {
+                '“' | '”' | '„' => '"',
+                '‘' | '’' => '\'',
+                _ => c,
+            })
+            .collect();
+        let text = Self::text_mask(&chars, lang);
+        let is_dash = |c: char| matches!(c, '—' | '–');
         let mut out = String::with_capacity(line.len());
-        let chars: Vec<char> = line.chars().collect();
+        // The layout reserves one column for a dash that really took two, so the gap that
+        // follows a widened dash is one space too wide.
+        let mut owed = false;
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
-            match c {
-                '“' | '”' | '„' => out.push('"'),
-                '‘' | '’' => out.push('\''),
-                '—' | '–' => {
-                    let prev = i.checked_sub(1).map(|j| chars[j]);
-                    let next = chars.get(i + 1).copied();
-                    let spaced = prev.is_none_or(char::is_whitespace)
-                        && next.is_none_or(char::is_whitespace);
-                    if spaced {
-                        out.push_str("->");
-                        // The layout reserved one column for the dash; `->` takes two.
-                        if next == Some(' ') && chars.get(i + 2) == Some(&' ') {
-                            i += 1;
-                        }
-                    } else if next.is_some_and(char::is_alphanumeric) {
-                        out.push_str("--");
-                    } else {
-                        out.push('-');
-                    }
+            if c == ' ' && owed && i > 0 && chars[i - 1] != ' ' && chars.get(i + 1) == Some(&' ') {
+                owed = false;
+                i += 1;
+                continue;
+            }
+            if !is_dash(c) {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let next = chars.get(i + 1).copied();
+            let word_before = prev.is_some_and(|p| p.is_alphanumeric() || p == '_');
+            let word_after = next.is_some_and(char::is_alphanumeric);
+            let in_run = prev.is_some_and(is_dash) || next.is_some_and(is_dash);
+            let spaced =
+                prev.is_none_or(char::is_whitespace) && next.is_none_or(char::is_whitespace);
+            let fixed = if spaced {
+                if !text[i] && Self::is_arrow(&chars, &text, i, lang) {
+                    "->"
+                } else {
+                    ""
                 }
-                _ => out.push(c),
+            } else if text[i] && word_before && !in_run {
+                "" // `fast—and safe`
+            } else if lang == "cpp"
+                && !text[i]
+                && (word_before || matches!(prev, Some(')' | ']')))
+                && next.is_some_and(|n| n.is_alphabetic() || n == '_')
+            {
+                "->" // `node->next`
+            } else if word_after {
+                "--"
+            } else {
+                "-"
+            };
+            if fixed.is_empty() {
+                out.push(c);
+            } else {
+                out.push_str(fixed);
+                owed |= fixed.len() == 2;
             }
             i += 1;
         }
         out
+    }
+
+    /// Whether the spaced dash at `at` was an arrow: a return type or a closure's, or
+    /// SQL's `column -> 'key'`.
+    fn is_arrow(chars: &[char], text: &[bool], at: usize, lang: &str) -> bool {
+        let before: String = chars[..at].iter().collect();
+        let before = before.trim();
+        let after: String = (at + 1..chars.len())
+            .filter(|&j| !text[j])
+            .map(|j| chars[j])
+            .collect();
+        let after = after.trim();
+        let quoted_next = chars[at + 1..].iter().find(|c| !c.is_whitespace()) == Some(&'\'');
+        let signature = [
+            "fn ", "fn(", "Fn(", "FnMut(", "FnOnce(", "def ", "func ", "auto ",
+        ]
+        .iter()
+        .any(|word| before.contains(word))
+            || before.starts_with(')')
+            || before.contains("](");
+        let body_follows = after.ends_with(['{', '}', ':', ';']) || after.ends_with(" where");
+        let after_params =
+            before.ends_with(')') || before.ends_with(") const") || before.ends_with(") noexcept");
+
+        before.ends_with('|')
+            || (after_params && (signature || body_follows))
+            || (before.is_empty() && body_follows)
+            || (lang == "sql" && quoted_next)
+    }
+
+    /// Marks the characters of a line that are comment or string text, not code. An unclosed
+    /// string runs to the end of the line.
+    fn text_mask(chars: &[char], lang: &str) -> Vec<bool> {
+        let mut mask = vec![false; chars.len()];
+        let start = chars
+            .iter()
+            .position(|c| !c.is_whitespace())
+            .unwrap_or(chars.len());
+        let slashes = !matches!(lang, "python" | "bash" | "yaml" | "toml" | "sql");
+        // Inside a `/* … */` block, lines conventionally start with `* `.
+        if slashes && chars[start..].starts_with(&['*', ' ']) {
+            mask[start..].fill(true);
+            return mask;
+        }
+        let mut i = start;
+        while i < chars.len() {
+            let rest = &chars[i..];
+            let gap_before = i == 0 || chars[i - 1].is_whitespace();
+            let comment = match lang {
+                "python" | "toml" => rest[0] == '#',
+                "bash" | "yaml" => rest[0] == '#' && gap_before,
+                "sql" => rest.starts_with(&['-', '-']),
+                _ => rest.starts_with(&['/', '/']),
+            };
+            if comment {
+                mask[i..].fill(true);
+                break;
+            }
+            if (slashes || lang == "sql") && rest.starts_with(&['/', '*']) {
+                let end = (i + 2..chars.len())
+                    .find(|&j| chars[j..].starts_with(&['*', '/']))
+                    .map_or(chars.len(), |j| j + 2);
+                mask[i..end].fill(true);
+                i = end;
+                continue;
+            }
+            let quote = rest[0];
+            let opens = match quote {
+                '"' => true,
+                '`' => matches!(lang, "typescript" | "go"),
+                // Rust lifetimes (`&'a str`) and digit separators are not strings.
+                '\'' if matches!(lang, "rust" | "cpp") => {
+                    rest.get(2) == Some(&'\'') || rest.get(1) == Some(&'\\')
+                }
+                '\'' => true,
+                _ => false,
+            };
+            if !opens {
+                i += 1;
+                continue;
+            }
+            let mut end = i + 1;
+            while end < chars.len() && chars[end] != quote {
+                end += if chars[end] == '\\' { 2 } else { 1 };
+            }
+            let end = (end + 1).min(chars.len());
+            mask[i..end].fill(true);
+            i = end;
+        }
+        mask
     }
 
     /// rustc's `  --> src/main.rs:14:21` pointer often comes back as `  —   src/...`.
@@ -214,14 +338,19 @@ impl CodeFormatter {
         (upper_stmt && upper_clause) || lower
     }
 
-    /// `(a, b) => …`, `(x => …`, `= x => …`: an arrow after a parameter list or a lone parameter.
+    /// `(a, b) => …`, `(a): T => …`, `(x => …`, `= x => …`, `key: x => …`: an arrow after a
+    /// parameter list or a lone parameter.
     fn has_js_arrow(line: &str) -> bool {
         line.match_indices("=>").any(|(at, _)| {
             let before = line[..at].trim_end();
             let param =
                 before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+            let opener = param.trim_end();
             before.ends_with(')')
-                || (param.len() < before.len() && param.trim_end().ends_with(['(', '=', ',']))
+                || before.contains("): ")
+                || (param.len() < before.len()
+                    && (opener.ends_with(['(', '=', ','])
+                        || (opener.ends_with(':') && !opener.ends_with("::"))))
         })
     }
 
@@ -375,9 +504,15 @@ impl CodeFormatter {
         // 6. Python before Rust (handles Python 3.10+ `match`/`case` inside `def`)
         let has_py_def = lines.iter().any(|l| {
             let t = l.trim();
-            let def = t.starts_with("def ") || t.starts_with("async def ");
-            (def && t.contains('(') && (t.contains("):") || t.contains(") ->")))
-                || (t.starts_with("class ") && t.ends_with(':'))
+            let t = t.strip_prefix("async ").unwrap_or(t);
+            let named = |rest: &str, ends: &[char]| {
+                rest.split_once(ends)
+                    .is_some_and(|(name, _)| Self::is_ident(name.trim()))
+            };
+            // The parameters may span lines, and OCR reads the `->` after them as a dash.
+            t.strip_prefix("def ").is_some_and(|r| named(r, &['(']))
+                || t.strip_prefix("class ")
+                    .is_some_and(|r| named(r, &['(', ':']) && r.contains(':'))
         });
         let has_py_import = (lines.iter().any(|l| Self::is_py_import(l))
             && (lines.len() >= 2 || trimmed.contains(" as ")))
@@ -510,20 +645,106 @@ mod tests {
     #[test]
     fn code_glyph_fixes() {
         assert_eq!(
-            CodeFormatter::fix_code_glyphs("fn f(x: u8) — u32 { “a” ‘b’ }"),
+            CodeFormatter::fix_code_glyphs("fn f(x: u8) — u32 { “a” ‘b’ }", "rust"),
             "fn f(x: u8) -> u32 { \"a\" 'b' }"
         );
         assert_eq!(
-            CodeFormatter::fix_code_glyphs("cargo test —offline"),
+            CodeFormatter::fix_code_glyphs("cargo test —offline", "bash"),
             "cargo test --offline"
         );
         assert_eq!(
-            CodeFormatter::fix_code_glyphs("fn f() —  u32 {"),
+            CodeFormatter::fix_code_glyphs("fn f() —  u32 {", "rust"),
             "fn f() -> u32 {"
         );
         assert_eq!(
-            CodeFormatter::fix_code_glyphs("    if x {\n    ¥\n¥"),
+            CodeFormatter::fix_code_glyphs("    if x {\n    ¥\n¥", "rust"),
             "    if x {\n    }\n}"
+        );
+    }
+
+    #[test]
+    fn dashes_that_were_arrows_are_restored() {
+        for (lang, ocr, want) in [
+            (
+                "rust",
+                "fn f<'a>(x: &str) — &'a str {",
+                "fn f<'a>(x: &str) -> &'a str {",
+            ),
+            ("rust", "    b: u32) — u32 {", "    b: u32) -> u32 {"),
+            ("rust", ") — Result<(), E>", ") -> Result<(), E>"),
+            ("rust", "    — Result<(), E> {", "    -> Result<(), E> {"),
+            (
+                "rust",
+                "let f = |x: u32| — u32 { x };",
+                "let f = |x: u32| -> u32 { x };",
+            ),
+            (
+                "rust",
+                "f: Box<dyn Fn(u8) — u8>,",
+                "f: Box<dyn Fn(u8) -> u8>,",
+            ),
+            ("rust", "fn f() — u8 { // a — b", "fn f() -> u8 { // a — b"),
+            (
+                "python",
+                "def f(a, b=\"x\") — dict:",
+                "def f(a, b=\"x\") -> dict:",
+            ),
+            (
+                "python",
+                "        b: int) — dict:",
+                "        b: int) -> dict:",
+            ),
+            (
+                "python",
+                "def f(x) — int: return x",
+                "def f(x) -> int: return x",
+            ),
+            ("go", "func f(x: Int) — Int {", "func f(x: Int) -> Int {"),
+            ("cpp", "auto f() const — int {", "auto f() const -> int {"),
+            ("cpp", "int t = p—w  * q—h;", "int t = p->w * q->h;"),
+            (
+                "sql",
+                "SELECT data — 'name' FROM users",
+                "SELECT data -> 'name' FROM users",
+            ),
+        ] {
+            assert_eq!(CodeFormatter::fix_code_glyphs(ocr, lang), want);
+        }
+    }
+
+    #[test]
+    fn real_dashes_in_comments_and_strings_are_kept() {
+        for (lang, line) in [
+            ("rust", "/// Loads the file — fast path first."),
+            ("rust", "// calls load() — never fails;"),
+            ("rust", "let x = 1; // one—two, pages 1–5"),
+            ("rust", "println!(\"done() — {left} bytes\");"),
+            ("rust", "    \"load() — wrapped string;"),
+            ("rust", " * load() — the entry point:"),
+            ("rust", "/* load() — old: */ let x = 1;"),
+            ("rust", "/l/ Loads the file — comment marker misread"),
+            ("python", "\"\"\"Call load() — defaults win:\"\"\""),
+            ("python", "    load(path) — reads the file"),
+            ("python", "# maps load() — value:"),
+            ("python", "print('done() — saved:')"),
+            ("typescript", "// wait() — then retry;"),
+            ("typescript", "log(`f() — ${x}`);"),
+            ("bash", "# deploy — production only"),
+            ("bash", "echo \"done — bye\""),
+            ("sql", "SELECT 1 -- active — last week"),
+            ("sql", "WHERE name = 'a — b';"),
+            ("yaml", "description: Fast — and safe"),
+        ] {
+            assert_eq!(CodeFormatter::fix_code_glyphs(line, lang), line);
+        }
+        // Option prefixes and rulers are still repaired there.
+        assert_eq!(
+            CodeFormatter::fix_code_glyphs("# see —help", "bash"),
+            "# see --help"
+        );
+        assert_eq!(
+            CodeFormatter::fix_code_glyphs("// ——— setup ———", "rust"),
+            "// --- setup ---"
         );
     }
 

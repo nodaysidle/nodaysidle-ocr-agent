@@ -12,7 +12,13 @@ fn languages_with_shared_syntax_are_told_apart() {
         ("typescript", "app.get('/', (req, res) => {\n  res.send('ok');\n});"),
         ("typescript", "import React from 'react'\nimport App from './App'"),
         ("typescript", "type Id = string"),
+        ("typescript", "rules: {\n  module: $ => repeat($._statement),\n}"),
+        ("typescript", "  query: string,\n): Promise<Track[]> => {"),
         ("python", "def f(x): return x"),
+        ("python", "def f(\n    path: str,\n    n: int,\n) \u{2014} dict:\n    return {}"),
+        ("python", "class A(B):  # note\n    pass"),
+        // As OCR returns it: the arrow is read as a dash.
+        ("python", "def f(path: str) \u{2014} dict:\n    return {}"),
         ("python", "def f():  # note\n    return 1"),
         ("python", "import os\nimport sys"),
         ("python", "class A(B):\n    pass"),
