@@ -12,9 +12,8 @@
 /// Calibrated with bench/ocr_bench.py: JetBrains Mono at 14 px loses accuracy at 1x, 16 px does not.
 pub const SMALL_TEXT_PX: usize = 16;
 
-/// Lines this tall or taller (zoomed text, video, slides) are shrunk: tesseract
-/// drops lone `}` and `|` lines and misreads glyphs at 40 px and above.
-/// Calibrated with bench/ocr_bench.py at 28, 40 and 56 px.
+/// Lines this tall (zoomed text, slides) are shrunk: tesseract misreads glyphs
+/// at 40 px and up and drops lone `}`/`|`; calibrated at 28, 40 and 56 px.
 pub const LARGE_TEXT_PX: usize = 26;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +84,11 @@ pub fn parse_pnm(bytes: &[u8]) -> Option<Gray> {
     if maxval != 255 || width == 0 || height == 0 {
         return None;
     }
-    pos += 1; // single whitespace byte after maxval
+    if bytes.get(pos) == Some(&b'\r') && bytes.get(pos + 1) == Some(&b'\n') {
+        pos += 2;
+    } else {
+        pos += 1;
+    }
     let len = width.checked_mul(height)?.checked_mul(channels)?;
     let raster = bytes.get(pos..pos.checked_add(len)?)?;
     let pixels = if channels == 1 {
@@ -129,12 +132,35 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
     ((299 * r as u32 + 587 * g as u32 + 114 * b as u32) / 1000) as u8
 }
 
+const MAX_IMAGE_PIXELS: usize = 64_000_000;
+
+fn pixel_count_ok(width: usize, height: usize) -> bool {
+    width > 0
+        && height > 0
+        && width
+            .checked_mul(height)
+            .is_some_and(|pixels| pixels <= MAX_IMAGE_PIXELS)
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?) as usize;
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?) as usize;
+    Some((width, height))
+}
+
 /// Decode a PNG to 8-bit luma. Transparent pixels are composited onto white,
 /// the usual page colour, so text on a transparent background keeps its contrast.
 pub fn decode_png(bytes: &[u8]) -> Option<Gray> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if !pixel_count_ok(info.width as usize, info.height as usize) {
+        return None;
+    }
     let mut buf = vec![0; reader.output_buffer_size()];
     let frame = reader.next_frame(&mut buf).ok()?;
     let data = &buf[..frame.buffer_size()];
@@ -218,15 +244,11 @@ fn otsu(hist: &[u64; 256], total: u64) -> u8 {
     best
 }
 
-/// Median height of horizontal ink bands (text lines), ignoring 1-2 px rules.
-/// Expects dark ink on a light background.
-/// Vertical ink runs at least this long are rules, borders, scrollbars or
-/// cursor columns, not glyph strokes (a 96 px line's tallest glyph is ~80 px).
+/// Vertical ink runs of this length or more are rules, borders, scrollbars or cursor columns.
 const RULE_PX: usize = 96;
 
-/// Per row, how many ink pixels belong to text. Pixels in vertical runs of
-/// `RULE_PX` or more do not count, so a border or split-pane divider does not
-/// make every row look like text.
+/// Per-row ink pixels belonging to text; vertical runs of `RULE_PX` or more
+/// are ignored so a border does not make every row look like text.
 pub fn text_ink_per_row(img: &Gray, threshold: u8) -> Vec<usize> {
     let (w, h) = (img.width, img.height);
     let mut per_row = vec![0usize; h];
@@ -251,6 +273,7 @@ pub fn text_ink_per_row(img: &Gray, threshold: u8) -> Vec<usize> {
     per_row
 }
 
+/// Median height of horizontal ink bands (text lines), ignoring 1-2 px rules.
 pub fn text_line_height(img: &Gray, threshold: u8) -> Option<usize> {
     let mut runs = Vec::new();
     let mut run = 0usize;
@@ -275,10 +298,15 @@ pub fn text_line_height(img: &Gray, threshold: u8) -> Option<usize> {
     Some(runs[runs.len() / 2])
 }
 
-/// Bilinear 2x upscale (matches what `grim -s 2` produced on scale-1 outputs).
-/// Shrink both dimensions by `k`, averaging each k×k block (a trailing partial
-/// row/column of blocks is dropped).
+/// Shrinks both dimensions by `k`, averaging k×k blocks and dropping partial edges.
 pub fn downscale(img: &Gray, k: usize) -> Gray {
+    if k == 0 || img.width < k || img.height < k {
+        return Gray {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+    }
     let (w, h) = (img.width / k, img.height / k);
     let area = (k * k) as u32;
     let mut out = Vec::with_capacity(w * h);
@@ -299,6 +327,7 @@ pub fn downscale(img: &Gray, k: usize) -> Gray {
     }
 }
 
+/// Bilinear 2x upscale (matches what `grim -s 2` produced on scale-1 outputs).
 pub fn upscale2(img: &Gray) -> Gray {
     let (w, h) = (img.width, img.height);
     let (ow, oh) = (w * 2, h * 2);
@@ -333,7 +362,6 @@ pub fn encode_pgm(img: &Gray) -> Vec<u8> {
     out
 }
 
-/// Prepare captured bytes for OCR. Non-PNM input passes through unchanged.
 const TILE: usize = 32;
 
 /// Median grey of each `TILE`×`TILE` tile. Text covers well under half of a
@@ -357,9 +385,7 @@ fn tile_medians(img: &Gray) -> Vec<u8> {
     out
 }
 
-/// When the selection holds both dark and light backgrounds (a dark code block
-/// on a light page, a light dialog over a dark editor), the grey halfway between
-/// them. `None` when one polarity covers the region.
+/// Grey halfway between dark and light regions; `None` when one polarity dominates.
 fn mixed_background_cutoff(medians: &[u8]) -> Option<u8> {
     let (dark, light): (Vec<u8>, Vec<u8>) = medians.iter().partition(|&&m| m < 128);
     let minority = dark.len().min(light.len());
@@ -370,9 +396,7 @@ fn mixed_background_cutoff(medians: &[u8]) -> Option<u8> {
     Some(((mean(&dark) + mean(&light)) / 2) as u8)
 }
 
-/// Invert only the pixels whose neighbourhood is dark, so every region ends up
-/// dark-on-light. The neighbourhood mean (an integral image, one pass) tracks
-/// the region boundary to within the ink's pull on it.
+/// Invert dark regions so all text ends up dark-on-light; an integral-image mean tracks the boundary.
 fn invert_dark_regions(img: &mut Gray, cutoff: u8) {
     const RADIUS: usize = 24;
     let (w, h) = (img.width, img.height);
@@ -400,7 +424,24 @@ fn invert_dark_regions(img: &mut Gray, cutoff: u8) {
     }
 }
 
+fn no_ink() -> Prepared {
+    Prepared {
+        data: Vec::new(),
+        scale: 1.0,
+        normalized: false,
+        inverted: false,
+        mixed: false,
+        has_ink: false,
+        line_px: None,
+        bands: Vec::new(),
+    }
+}
+
+/// Prepare captured bytes for OCR. Non-PNM/PNG input passes through unchanged.
 pub fn prepare(bytes: &[u8]) -> Prepared {
+    if png_dimensions(bytes).is_some_and(|(w, h)| !pixel_count_ok(w, h)) {
+        return no_ink();
+    }
     let Some(mut img) = parse_pnm(bytes).or_else(|| decode_png(bytes)) else {
         return Prepared {
             data: bytes.to_vec(),
@@ -421,16 +462,7 @@ pub fn prepare(bytes: &[u8]) -> Prepared {
         hist.iter().rposition(|&c| c > 0).unwrap_or(0),
     );
     if hi - lo < 24 {
-        return Prepared {
-            data: Vec::new(),
-            scale: 1.0,
-            normalized: false,
-            inverted: false,
-            mixed: false,
-            has_ink: false,
-            line_px: None,
-            bands: Vec::new(),
-        };
+        return no_ink();
     }
 
     // After this, text is dark on a light background everywhere, and `threshold`
@@ -461,8 +493,12 @@ pub fn prepare(bytes: &[u8]) -> Prepared {
         Some(h) if h >= LARGE_TEXT_PX && h * 2 <= img.height => {
             // Bring the line height to roughly 14-21 px, where tesseract reads best.
             let k = h.div_ceil(24).clamp(2, 6);
-            img = downscale(&img, k);
-            1.0 / k as f32
+            if img.width >= k {
+                img = downscale(&img, k);
+                1.0 / k as f32
+            } else {
+                1.0
+            }
         }
         _ => 1.0,
     };
@@ -502,9 +538,7 @@ fn max_bands() -> usize {
         .min(6)
 }
 
-/// Rows at which to split a tall image into bands of at least 8 text lines,
-/// always in the middle of a blank gap so no glyph is cut. Returns the band
-/// boundaries including 0 and the height, or nothing when one band is best.
+/// Split a tall image in the middle of blank gaps; returns 0..height boundaries or nothing.
 pub fn band_cuts(img: &Gray, threshold: u8, line_px: usize, max_bands: usize) -> Vec<usize> {
     let h = img.height;
     let lines = h / (line_px + line_px / 4).max(1);
@@ -600,6 +634,24 @@ mod tests {
         assert!(parse_pnm(b"P6\n10 10\n255\nshort").is_none());
         assert!(parse_pnm(b"P6\n0 10\n255\n").is_none());
         assert!(parse_pnm(b"P6\n99999999999 99999999999\n255\n").is_none());
+    }
+
+    #[test]
+    fn pnm_crlf_header_keeps_the_first_raster_byte() {
+        let img = parse_pnm(b"P5\r\n1 1\r\n255\r\n\x00").unwrap();
+        assert_eq!(img.pixels, vec![0]);
+    }
+
+    #[test]
+    fn oversized_png_headers_are_rejected_before_decoding() {
+        assert!(pixel_count_ok(100, 100));
+        assert!(!pixel_count_ok(0, 1));
+        assert!(!pixel_count_ok(10_000, 10_000));
+        let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        header.extend_from_slice(&100_000u32.to_be_bytes());
+        header.extend_from_slice(&100_000u32.to_be_bytes());
+        assert_eq!(png_dimensions(&header), Some((100_000, 100_000)));
+        assert!(!prepare(&header).has_ink);
     }
 
     #[test]

@@ -74,12 +74,30 @@ fn prefixed_secret(token: &str) -> Option<&'static str> {
     None
 }
 
+fn token_like(token: &str, min_with_digit: usize) -> bool {
+    if token.len() >= 24 {
+        return true;
+    }
+    token.len() >= min_with_digit && token.chars().any(|c| c.is_ascii_digit())
+}
+
 fn assigned_secret(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     KEY_WORDS.iter().any(|key| {
         lower.match_indices(key).any(|(at, _)| {
-            let after = lower[at + key.len()..].trim_start_matches(QUOTES);
-            let Some(value) = after.strip_prefix(['=', ':']) else {
+            let end = at + key.len();
+            if lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return false;
+            }
+            let after = lower[end..].trim_start_matches(QUOTES);
+            let Some(value) = after
+                .strip_prefix(":=")
+                .or_else(|| after.strip_prefix(['=', ':']))
+            else {
                 return false;
             };
             let value = value.trim_start_matches(QUOTES);
@@ -90,7 +108,7 @@ fn assigned_secret(line: &str) -> bool {
                 return value.len() >= 6 && strong && !value.contains(['(', '<', '{', '$']);
             }
             let token: String = value.chars().take_while(|c| token_chars(*c)).collect();
-            token.len() >= 12 && token.chars().any(|c| c.is_ascii_digit())
+            token_like(&token, 12)
         })
     })
 }
@@ -123,7 +141,7 @@ fn bearer_token(line: &str) -> bool {
                 .chars()
                 .take_while(|c| token_chars(*c))
                 .collect();
-            token.len() >= 20 && token.chars().any(|c| c.is_ascii_digit())
+            token_like(&token, 20)
         })
 }
 
@@ -181,6 +199,18 @@ mod tests {
             detect("client_secret: 9f8e7d6c5b4a3f2e1d0c"),
             Some("credential assignment")
         );
+        assert_eq!(
+            detect("password := \"hunter2hunter2\""),
+            Some("credential assignment")
+        );
+        assert_eq!(
+            detect("token = abcdefghijklmnopqrstuvwx"),
+            Some("credential assignment")
+        );
+        assert_eq!(
+            detect("Authorization: Bearer abcdefghijklmnopqrstuvwxyz"),
+            Some("credential assignment")
+        );
     }
 
     #[test]
@@ -193,6 +223,7 @@ mod tests {
             "The task-runner-skeleton-template is ready",
             "ghp_short",
             "AKIA is the prefix for AWS keys",
+            "secretary: 1234567890123",
         ] {
             assert_eq!(detect(text), None, "{text}");
         }

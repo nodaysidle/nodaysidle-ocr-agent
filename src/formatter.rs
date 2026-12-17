@@ -130,7 +130,7 @@ impl CodeFormatter {
                     ""
                 }
             } else if text[i] && word_before && !in_run {
-                "" // `fast—and safe`
+                "" // keep the dash in comments and strings
             } else if lang == "cpp"
                 && !text[i]
                 && (word_before || matches!(prev, Some(')' | ']')))
@@ -375,7 +375,7 @@ impl CodeFormatter {
         let lines: Vec<&str> = trimmed.lines().collect();
         let code = |lang: &str| ContentKind::Code(lang.to_string());
 
-        // 1. Compiler diagnostics and stack traces (anchored markers)
+        // Compiler diagnostics and stack traces (anchored markers)
         if lines.iter().any(|l| {
             let t = l.trim_start();
             t.contains("error[E")
@@ -394,7 +394,6 @@ impl CodeFormatter {
             return ContentKind::Diagnostic;
         }
 
-        // 2. JSON
         if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
             || (trimmed.starts_with('[') && trimmed.ends_with(']')))
             && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
@@ -402,7 +401,7 @@ impl CodeFormatter {
             return code("json");
         }
 
-        // 3. C / C++ (before TypeScript: `#include` and `template` lines are unambiguous)
+        // C / C++ before TypeScript: `#include` and `template` lines are unambiguous.
         if Self::has_line_prefix(
             &lines,
             &[
@@ -416,7 +415,7 @@ impl CodeFormatter {
             return code("cpp");
         }
 
-        // 4. Go (before TypeScript/Rust: `func` and `package` lines)
+        // Go before TypeScript/Rust: `func` and `package` lines are unambiguous.
         let go_package = lines.iter().any(|l| {
             l.trim()
                 .strip_prefix("package ")
@@ -427,7 +426,7 @@ impl CodeFormatter {
             return code("go");
         }
 
-        // 5a. Shell `export NAME=value` (before TypeScript, which also has `export`)
+        // Shell `export NAME=value` before TypeScript, which also has `export`.
         let shell_export = lines.iter().any(|l| {
             l.trim_start()
                 .strip_prefix("export ")
@@ -438,7 +437,7 @@ impl CodeFormatter {
             return code("bash");
         }
 
-        // 5b. Rust `match` arms and consts look like TypeScript, so unambiguous items go first
+        // Rust `match` arms and consts look like TypeScript, so unambiguous items go first.
         if Self::has_line_prefix(
             &lines,
             &[
@@ -460,7 +459,7 @@ impl CodeFormatter {
             return code("rust");
         }
 
-        // 5. TypeScript / JavaScript before Python (handles `import { ... } from '...'`)
+        // TypeScript / JavaScript before Python, handling `import { ... } from '...'`.
         let has_js_import =
             Self::has_line_prefix(&lines, &["import {", "import * as ", "import type "])
                 && trimmed.contains(" from ")
@@ -501,7 +500,7 @@ impl CodeFormatter {
             return code("typescript");
         }
 
-        // 6. Python before Rust (handles Python 3.10+ `match`/`case` inside `def`)
+        // Python before Rust, handling Python 3.10+ `match`/`case` inside `def`.
         let has_py_def = lines.iter().any(|l| {
             let t = l.trim();
             let t = t.strip_prefix("async ").unwrap_or(t);
@@ -522,7 +521,6 @@ impl CodeFormatter {
             return code("python");
         }
 
-        // 7. Rust
         let has_rust_decl = Self::has_line_prefix(
             &lines,
             &[
@@ -552,12 +550,10 @@ impl CodeFormatter {
             return code("rust");
         }
 
-        // 8. SQL
         if Self::looks_like_sql(&lines) {
             return code("sql");
         }
 
-        // 9. Shell commands (anchored)
         let has_shell_prompt = Self::has_line_prefix(&lines, &["$ ", "#!/"]);
         let has_shell_cmd = Self::has_line_prefix(
             &lines,
@@ -580,7 +576,7 @@ impl CodeFormatter {
             return code("bash");
         }
 
-        // 10. TOML and YAML (structured config: need several lines that all fit)
+        // TOML and YAML: structured config needs several lines that all fit.
         let content: Vec<&str> = lines
             .iter()
             .copied()

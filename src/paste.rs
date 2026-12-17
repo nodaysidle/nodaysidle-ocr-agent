@@ -9,6 +9,7 @@
 //! works around Hyprland's stuck synthetic-key bug. Elsewhere it falls back to
 //! `wtype` with Ctrl+Shift+V (paste in terminals, plain-text paste in browsers).
 
+use crate::error::{last_non_empty_line, OcrError};
 use crate::proc::cmd;
 use serde_json::Value;
 
@@ -64,22 +65,43 @@ pub async fn active_window() -> Option<Window> {
     parse_active_window(&String::from_utf8_lossy(&out.stdout))
 }
 
-async fn hyprctl_dispatch(expr: &str) -> Result<(), String> {
+enum DispatchError {
+    Unavailable,
+    Failed(String),
+}
+
+fn is_unavailable_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["unknown", "not found", "invalid", "no such"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+async fn hyprctl_dispatch(expr: &str) -> Result<(), DispatchError> {
     let out = cmd("hyprctl")
         .args(["dispatch", expr])
         .timeout_ms(2000)
         .run()
         .await
-        .map_err(|e| e.notification_message())?;
+        .map_err(|e| match e {
+            OcrError::MissingTool(_) => DispatchError::Unavailable,
+            other => DispatchError::Failed(other.notification_message()),
+        })?;
     let reply = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() && reply == "ok" {
-        Ok(())
+        return Ok(());
+    }
+    let stderr = last_non_empty_line(&out.stderr);
+    let detail = match (reply.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{reply}: {stderr}"),
+        (false, true) => reply,
+        (true, false) => stderr,
+        (true, true) => "hyprctl dispatch failed".to_string(),
+    };
+    if is_unavailable_message(&detail) {
+        Err(DispatchError::Unavailable)
     } else {
-        Err(if reply.is_empty() {
-            "hyprctl dispatch failed".to_string()
-        } else {
-            reply
-        })
+        Err(DispatchError::Failed(detail))
     }
 }
 
@@ -134,7 +156,8 @@ pub async fn paste_into(target: Option<&Window>) -> PasteOutcome {
     let into = app_name(&target.class);
     let result = match hyprctl_dispatch("o.universal_paste").await {
         Ok(()) => Ok(()),
-        Err(_) => wtype_paste().await, // plain Hyprland without Omarchy's helpers
+        Err(DispatchError::Unavailable) => wtype_paste().await,
+        Err(DispatchError::Failed(reason)) => Err(reason),
     };
     match result {
         Ok(()) => PasteOutcome::Pasted { into },
@@ -168,5 +191,15 @@ mod tests {
         assert_eq!(app_name("com.mitchellh.ghostty"), "ghostty");
         assert_eq!(app_name("firefox"), "firefox");
         assert_eq!(app_name(""), "window");
+    }
+
+    #[test]
+    fn only_missing_helpers_allow_the_wtype_fallback() {
+        assert!(is_unavailable_message("unknown request: o.universal_paste"));
+        assert!(is_unavailable_message("Invalid dispatcher"));
+        assert!(is_unavailable_message("o.universal_paste: not found"));
+        assert!(!is_unavailable_message("timeout"));
+        assert!(!is_unavailable_message("hyprctl dispatch failed"));
+        assert!(!is_unavailable_message("ok"));
     }
 }

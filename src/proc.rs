@@ -49,6 +49,7 @@ extern "C" {
 }
 
 pub const SIGTERM: i32 = 15;
+pub const SIGKILL: i32 = 9;
 
 /// Send `sig` to a process (`pid > 0`) or a process group (`pid < 0`).
 pub fn send_signal(pid: i32, sig: i32) {
@@ -67,6 +68,7 @@ impl Drop for GroupKill {
     fn drop(&mut self) {
         if let Some(pgid) = self.0 {
             send_signal(-pgid, SIGTERM);
+            send_signal(-pgid, SIGKILL);
         }
     }
 }
@@ -124,18 +126,15 @@ impl Proc {
         self
     }
 
-    /// The program forks a long-lived child that inherits stdio (wl-copy keeps
-    /// serving the clipboard). Waiting for EOF on its pipes would block until the
-    /// clipboard changes, so wait for the exit status only and read stderr just
-    /// when the program failed (then no daemon holds the pipe).
+    /// For programs that fork a daemon inheriting stdio (wl-copy): wait for exit
+    /// status, not pipe EOF; stderr is read only when the program fails.
     pub fn daemonizes(mut self) -> Self {
         self.daemonizes = true;
         self
     }
 
-    /// Run in a new process group, and kill the whole group (including anything
-    /// the program started in the background) on timeout, failure or drop. On
-    /// success the group is left alone: what it started is the caller's now.
+    /// Run in a new process group and kill the whole group on timeout, failure or drop.
+    /// On success the group survives, so the caller owns what the script started.
     pub fn own_process_group(mut self) -> Self {
         self.own_group = true;
         self
@@ -145,6 +144,7 @@ impl Proc {
     pub fn spawn_background(self) -> Result<Child, OcrError> {
         Command::new(self.program)
             .args(&self.args)
+            .env_remove("LIQUID_API_KEY")
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -162,6 +162,7 @@ impl Proc {
         }
         let mut child = command
             .args(&self.args)
+            .env_remove("LIQUID_API_KEY")
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .stdin(if self.input.is_some() {
                 Stdio::piped()
@@ -194,7 +195,7 @@ impl Proc {
             }
         };
 
-        let seconds = self.timeout.as_secs().max(1);
+        let millis = self.timeout.as_millis() as u64;
         let wait_err = |e: std::io::Error| OcrError::Io {
             context: format!("Failed to wait for {program}"),
             detail: e.to_string(),
@@ -202,17 +203,26 @@ impl Proc {
 
         let work = async {
             if self.daemonizes {
-                let stderr_pipe = child.stderr.take();
+                let stderr_task = child.stderr.take().map(|mut pipe| {
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut limited = (&mut pipe).take(64 * 1024);
+                        let _ = limited.read_to_end(&mut buf).await;
+                        buf
+                    })
+                });
                 let ((), status) = tokio::join!(writer, child.wait());
                 let status = status.map_err(wait_err)?;
                 let mut stderr = Vec::new();
-                if !status.success() {
-                    if let Some(mut pipe) = stderr_pipe {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            pipe.read_to_end(&mut stderr),
-                        )
-                        .await;
+                if let Some(mut handle) = stderr_task {
+                    if status.success() {
+                        handle.abort();
+                    } else if let Ok(Ok(buf)) =
+                        tokio::time::timeout(Duration::from_millis(500), &mut handle).await
+                    {
+                        stderr = buf;
+                    } else {
+                        handle.abort();
                     }
                 }
                 Ok(Output {
@@ -249,7 +259,7 @@ impl Proc {
             Ok(result) => result,
             Err(_) => Err(OcrError::Timeout {
                 name: program,
-                seconds,
+                millis,
             }),
         };
         if result.as_ref().is_ok_and(|out| out.status.success()) {

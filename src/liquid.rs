@@ -211,11 +211,21 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn curl_accepts_generated_config_on_stdin() {
-        // The API host is pinned to an unused localhost port, so nothing leaves the machine:
-        // a refused connection (7) proves curl parsed the whole config without error.
+        if !crate::capture::on_path("curl") {
+            return;
+        }
+        // The API host is pinned to localhost and proxies are disabled, so nothing leaves
+        // the machine: a refused connection (7) proves curl parsed the config.
         let config = build_curl_config("secret-key", &build_request_body("fn \"main\"() {}\n"));
         let out = cmd("curl")
-            .args(["-K", "-", "--resolve", "api.liquid.ai:443:127.0.0.1"])
+            .args([
+                "-K",
+                "-",
+                "--noproxy",
+                "*",
+                "--resolve",
+                "api.liquid.ai:443:127.0.0.1",
+            ])
             .stdin(config)
             .run()
             .await

@@ -36,6 +36,7 @@ These numbers come from `bench/ocr_bench.py`. It renders code (Python, Rust), pr
 Where the speed and accuracy come from:
 
 - **Pixels stay in RAM** as raw PPM from `grim`. Nothing is written to disk.
+- **Preparation covers captured PPM and PNG/PNM `--image` input**; JPEG, GIF, BMP, TIFF and WebP are passed to tesseract as-is, without grayscale, inversion, scaling or banding.
 - **The image is prepared in Rust before tesseract sees it:**
   - It is converted to grayscale, and dark themes are inverted to dark-on-light, which lets tesseract skip its second, inverted pass.
   - It is upscaled 2x only when text lines are under 16 px, and shrunk when they are 26 px or more. Tesseract reads best at about 14–24 px, and it drops lone `}` lines from very large text.
@@ -111,8 +112,9 @@ Options:
   - `password=`/`token:`-style assignments
 - **QR codes.** Their payloads are treated the same way, since they often hold TOTP seeds or Wi-Fi passwords.
 - **Optional Liquid classifier.** When `LIQUID_API_KEY` is set, up to 6000 characters of the recognised text are sent to Liquid's d1.2 API (`api.liquid.ai`, HTTPS only) for a second opinion on the language and on secrets.
-  - The clipboard is filled first, so the call never delays it.
+  - The clipboard is filled first, so the call never delays it. With `--paste`, pasting starts immediately after the local copy; Liquid still updates the clipboard and notification when its verdict arrives.
   - The call has a 2.5 s budget, and on any failure the local result stands.
+  - The copy is refreshed only if the clipboard still holds the text this capture put there.
   - It is skipped automatically when a local secret is found.
   - The key and text go to `curl` on stdin, so they never appear in the process list.
   - `--no-ai` or `--raw` turns it off for a capture. Unset the key to turn it off for good.

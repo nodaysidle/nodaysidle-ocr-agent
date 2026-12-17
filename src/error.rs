@@ -9,7 +9,7 @@ pub enum OcrError {
     EmptyGeometry,
     BadImage(String),
     Tool { name: &'static str, stderr: String },
-    Timeout { name: &'static str, seconds: u64 },
+    Timeout { name: &'static str, millis: u64 },
     Io { context: String, detail: String },
 }
 
@@ -39,7 +39,13 @@ impl OcrError {
                     format!("{name} failed: {stderr}")
                 }
             }
-            Self::Timeout { name, seconds } => format!("{name} timed out after {seconds}s"),
+            Self::Timeout { name, millis } => {
+                if millis % 1000 == 0 {
+                    format!("{name} timed out after {}s", millis / 1000)
+                } else {
+                    format!("{name} timed out after {:.1}s", *millis as f64 / 1000.0)
+                }
+            }
             Self::Io { context, detail } => format!("{context}: {detail}"),
         }
     }
@@ -103,10 +109,18 @@ mod tests {
             (
                 OcrError::Timeout {
                     name: "tesseract",
-                    seconds: 20,
+                    millis: 20_000,
                 },
                 1,
                 "tesseract timed out after 20s",
+            ),
+            (
+                OcrError::Timeout {
+                    name: "curl",
+                    millis: 2500,
+                },
+                1,
+                "curl timed out after 2.5s",
             ),
             (
                 OcrError::Io {

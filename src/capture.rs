@@ -7,8 +7,8 @@
 //! pixels, so the capture matches what was selected, and it is torn down on
 //! every path, including errors and cancellation.
 
-use crate::error::OcrError;
-use crate::proc::{cmd, send_signal, SIGTERM};
+use crate::error::{last_non_empty_line, OcrError};
+use crate::proc::{cmd, send_signal, SIGKILL, SIGTERM};
 use tokio::process::Child;
 
 const PICKER: &str = "omarchy-capture-region";
@@ -29,7 +29,10 @@ impl Drop for Freeze {
             Self::Child(child) => {
                 let _ = child.start_kill();
             }
-            Self::Pid(pid) => send_signal(*pid, SIGTERM),
+            Self::Pid(pid) => {
+                send_signal(*pid, SIGTERM);
+                send_signal(*pid, SIGKILL);
+            }
         }
     }
 }
@@ -82,6 +85,10 @@ pub fn is_geometry(s: &str) -> bool {
         && h.parse::<u32>().is_ok_and(|h| h > 0)
 }
 
+fn is_quiet_cancel(code: Option<i32>, stderr: &[u8]) -> bool {
+    code == Some(1) && stderr.iter().all(u8::is_ascii_whitespace)
+}
+
 async fn pick_with_omarchy() -> Result<(Freeze, String), OcrError> {
     let output = cmd(PICKER)
         .args(["smart", "--keep-freeze"])
@@ -90,16 +97,17 @@ async fn pick_with_omarchy() -> Result<(Freeze, String), OcrError> {
         .timeout_ms(SELECTION_TIMEOUT_MS)
         .run()
         .await?;
-    let (pid, geometry) = parse_picker_output(&String::from_utf8_lossy(&output.stdout));
-    let freeze = pid.map_or(Freeze::None, Freeze::Pid);
-    match output.status.code() {
-        Some(0) => {}
-        Some(1) => return Err(OcrError::Cancelled), // Esc, or an empty selection
-        _ => {
-            output.success_or_tool(PICKER)?;
+    if !output.status.success() {
+        if is_quiet_cancel(output.status.code(), &output.stderr) {
             return Err(OcrError::Cancelled);
         }
+        return Err(OcrError::Tool {
+            name: PICKER,
+            stderr: last_non_empty_line(&output.stderr),
+        });
     }
+    let (pid, geometry) = parse_picker_output(&String::from_utf8_lossy(&output.stdout));
+    let freeze = pid.map_or(Freeze::None, Freeze::Pid);
     match geometry {
         Some(g) => Ok((freeze, g)),
         None => Err(OcrError::EmptyGeometry),
@@ -117,7 +125,13 @@ async fn pick_with_slurp() -> Result<(Freeze, String), OcrError> {
     };
     let output = cmd("slurp").timeout_ms(SELECTION_TIMEOUT_MS).run().await?;
     if !output.status.success() {
-        return Err(OcrError::Cancelled);
+        if is_quiet_cancel(output.status.code(), &output.stderr) {
+            return Err(OcrError::Cancelled);
+        }
+        return Err(OcrError::Tool {
+            name: "slurp",
+            stderr: last_non_empty_line(&output.stderr),
+        });
     }
     let geometry = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !is_geometry(&geometry) {
@@ -167,6 +181,15 @@ mod tests {
         assert!(!is_geometry("0,0 0x600"));
         assert!(!is_geometry("monitor:DP-1"));
         assert!(!is_geometry("selection cancelled"));
+    }
+
+    #[test]
+    fn only_a_silent_exit_one_is_a_cancel() {
+        assert!(is_quiet_cancel(Some(1), b""));
+        assert!(is_quiet_cancel(Some(1), b" \n\t"));
+        assert!(!is_quiet_cancel(Some(1), b"cannot connect"));
+        assert!(!is_quiet_cancel(Some(2), b""));
+        assert!(!is_quiet_cancel(None, b""));
     }
 
     #[test]

@@ -11,6 +11,7 @@ optdepends=(
   'hyprpicker: freeze the screen while selecting (outside Omarchy)'
   'zbar: decode QR codes in the selection'
   'wtype: paste fallback for --paste'
+  'libnotify: notify-send notification fallback'
   'curl: optional Liquid classifier (LIQUID_API_KEY)'
   'tesseract-data-slv: Slovenian OCR language data'
 )

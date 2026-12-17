@@ -8,6 +8,7 @@ pub mod liquid;
 pub mod notify;
 pub mod ocr;
 pub mod paste;
+pub mod pipeline;
 pub mod proc;
 pub mod qr;
 pub mod secrets;
