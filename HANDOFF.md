@@ -1,6 +1,6 @@
 # HANDOFF — nodaysidle-ocr-agent
 
-Updated 2026-12-08. Target: Arch Linux / Omarchy (Hyprland 0.57 with Lua config, Wayland).
+Updated 2026-12-17. Target: Arch Linux / Omarchy (Hyprland 0.57 with Lua config, Wayland).
 
 ## Goal
 
@@ -62,7 +62,7 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 
 **Goal:** audit the code and propose improvements. The owner then approved applying the fixes.
 
-**Done:** full source read. The problems below were reproduced, and all are fixed (the em dash in the follow-up below). `tests/audit_regressions.rs` covers the formatter and secret fixes; the QR, Liquid and closed-pipe fixes were checked by hand on the installed binary and have no automated test. 75/75 tests, fmt and clippy `-D warnings` pass. Line numbers are from before the fixes:
+**Done:** full source read. The problems below were reproduced, and all are fixed (the em dash in the follow-up below). `tests/audit_regressions.rs` covers the formatter and secret fixes; the QR, Liquid and closed-pipe fixes were checked by hand on the audit build and have no automated test. 75/75 tests, fmt and clippy `-D warnings` pass. Line numbers are from before the fixes:
 - `qr.rs:12`: `zbarimg … -` writes the whole screenshot to a file in `/tmp` on each capture (tmpfs on this machine). `pnm:-` avoids it.
 - `secrets.rs`: misses ordinary passwords, `scheme://user:pass@host`, non-JWT bearer tokens and curly-quoted values. With `LIQUID_API_KEY` set, missed text goes to Liquid.
 - `main.rs:157`: QR control characters (`ESC[201~`) reach the output unchanged.
@@ -70,7 +70,7 @@ Take the screen-to-text agent to a production v0.3.0: select a region, then get 
 - `formatter.rs:98`: a spaced em dash becomes `->` in comments and strings.
 - `--stdout` panics (exit 101) when the reader closes the pipe.
 
-**Installed:** `~/.local/bin/nodaysidle-ocr-agent` is now a local build with these fixes. It still reports 0.3.0, but it is no longer the published release binary. That one is kept as `nodaysidle-ocr-agent.v0.3.0.bak` beside it.
+**Installed:** the published `v0.3.0` release binary. Builds with these fixes were installed for part of 2026-12-17, then the owner had the release put back. `~/.local/bin/nodaysidle-ocr-agent` is now identical to `nodaysidle-ocr-agent.v0.3.0.bak` beside it (sha256 `d7d61bda…`), so the problems listed above are present in the installed tool. To install the fixed code: `cargo build --release --locked && install -m755 target/release/nodaysidle-ocr-agent ~/.local/bin/`.
 
 **Follow-up (same day):** the em dash is fixed. Tesseract reads both `->` and a real em dash as `—`, so a dash now becomes an arrow only where a signature, closure, C++ member access or SQL `-> 'key'` calls for one; comments and strings keep it. A real `->` inside a comment therefore stays `—`. This also repairs a regression from the audit fixes (`9d3aa0b`): Python functions with a return type, or with parameters over several lines, were no longer fenced, and neither was TypeScript with `key: x => …` or an arrow after a return type. 77/77 tests. Old release code and new code were also compared on 12,225 snippets of real files with ` -> ` swapped for ` — `: two snippets that the old one labelled correctly now get another label (a Markdown note quoting Rust, a JSX fragment fenced as text).
 
