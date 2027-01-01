@@ -54,7 +54,7 @@ sudo pacman -S --needed grim slurp tesseract tesseract-data-eng wl-clipboard
 Precompiled binary:
 
 ```bash
-curl -fsSL https://github.com/nodaysidle/nodaysidle-ocr-agent/releases/download/v0.3.0/nodaysidle-ocr-agent-v0.3.0-x86_64-unknown-linux-gnu.tar.gz \
+curl -fsSL https://github.com/nodaysidle/nodaysidle-ocr-agent/releases/download/v0.3.1/nodaysidle-ocr-agent-v0.3.1-x86_64-unknown-linux-gnu.tar.gz \
   | tar -xz -C ~/.local/bin/ nodaysidle-ocr-agent
 ln -sf nodaysidle-ocr-agent ~/.local/bin/way-ocr-agent
 ```
